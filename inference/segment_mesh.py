@@ -19,6 +19,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -136,9 +137,43 @@ def to_vae_frame(V: np.ndarray, input_frame: str) -> np.ndarray:
     return np.ascontiguousarray(vin, dtype=np.float32)
 
 
+def _mesh_fingerprint(
+    mesh_path: Path,
+    V: np.ndarray,
+    F: np.ndarray,
+    center: np.ndarray,
+    scale: float,
+    face_counts: list[int],
+) -> str:
+    """Compute a content SHA-256 fingerprint of the input mesh file and loaded geometry."""
+    h = hashlib.sha256()
+    with mesh_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    v_arr = np.ascontiguousarray(V, dtype=np.float32)
+    f_arr = np.ascontiguousarray(F, dtype=np.int64)
+    c_arr = np.ascontiguousarray(center, dtype=np.float64)
+    h.update(
+        json.dumps(
+            {
+                "v_shape": list(v_arr.shape),
+                "f_shape": list(f_arr.shape),
+                "scale": float(scale),
+                "geometry_face_counts": [int(x) for x in face_counts],
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    h.update(c_arr.tobytes())
+    h.update(v_arr.tobytes())
+    h.update(f_arr.tobytes())
+    return h.hexdigest()
+
+
 def _cache_matches(
     info_path: Path,
     mesh: Path,
+    mesh_fingerprint: str,
     n_faces: int,
     res: int,
     run: Path,
@@ -146,7 +181,7 @@ def _cache_matches(
     weights: str,
     input_frame: str,
 ) -> bool:
-    """Return True if an existing res*/info.json matches the current mesh, frame, and checkpoint."""
+    """Return True if an existing res*/info.json matches the current mesh content, frame, and checkpoint."""
     if not info_path.is_file():
         return False
     try:
@@ -154,7 +189,8 @@ def _cache_matches(
     except (OSError, ValueError):
         return False
     if (
-        info.get("resolution") != res
+        info.get("mesh_fingerprint") != mesh_fingerprint
+        or info.get("resolution") != res
         or info.get("faces") != int(n_faces)
         or info.get("step") != step
         or info.get("weights") != weights
@@ -236,6 +272,8 @@ def main() -> int:
         raise ValueError("All requested K values must be >= 1")
 
     geoms, V, F, center, scale = load_scene(args.mesh)
+    face_counts = [int(len(g.faces)) for g in geoms]
+    mesh_fingerprint = _mesh_fingerprint(args.mesh, V, F, center, scale, face_counts)
     V_vae = to_vae_frame(V, args.input_frame)
     F = np.ascontiguousarray(F, dtype=np.int64)
     centroids_vae = V_vae[F].mean(1)
@@ -252,7 +290,7 @@ def main() -> int:
         needed_ks = sorted(set(ks) | {k for r, k in export_items if r == res})
         info_path = out / "info.json"
         if not args.overwrite and _cache_matches(
-            info_path, args.mesh, len(F), res, args.run, args.step, args.weights, args.input_frame
+            info_path, args.mesh, mesh_fingerprint, len(F), res, args.run, args.step, args.weights, args.input_frame
         ):
             missing_ks = [k for k in needed_ks if not (out / f"face_labels_k{k:02d}.npy").is_file()]
             if not missing_ks:
@@ -295,6 +333,7 @@ def main() -> int:
         (out / "grid.vxz").unlink()
         info = {
             "mesh": str(args.mesh.expanduser().resolve()),
+            "mesh_fingerprint": mesh_fingerprint,
             "resolution": res,
             "input_frame": args.input_frame,
             "faces": int(len(F)),
@@ -308,7 +347,7 @@ def main() -> int:
             "run": str(args.run.expanduser().resolve()),
             "step": args.step,
             "weights": args.weights,
-            "geometry_face_counts": [int(len(g.faces)) for g in geoms],
+            "geometry_face_counts": face_counts,
         }
         info_path.write_text(json.dumps(info, indent=1) + "\n")
         print(
@@ -319,20 +358,34 @@ def main() -> int:
 
     for res, k in export_items:
         out = args.out / f"res{res}"
+        if not _cache_matches(
+            out / "info.json",
+            args.mesh,
+            mesh_fingerprint,
+            len(F),
+            res,
+            args.run,
+            args.step,
+            args.weights,
+            args.input_frame,
+        ):
+            raise ValueError(
+                f"Cached labels under {out} do not match the current mesh, input frame, or checkpoint. "
+                f"Include {res} in --resolutions to compute labels for res{res}."
+            )
         label_path = out / f"face_labels_k{k:02d}.npy"
         if not label_path.is_file():
-            if _cache_matches(
-                out / "info.json", args.mesh, len(F), res, args.run, args.step, args.weights, args.input_frame
-            ):
-                _cut_from_cached_tree(out, len(F), [k])
+            _cut_from_cached_tree(out, len(F), [k])
         if not label_path.is_file():
             raise FileNotFoundError(
                 f"Missing {label_path}. Include {res} in --resolutions to compute labels for res{res}."
             )
         lab = np.load(label_path)
+        if len(lab) != len(F):
+            raise ValueError(f"Label count ({len(lab)}) in {label_path} does not match mesh faces ({len(F)})")
         export_textured(
             geoms,
-            [len(g.faces) for g in geoms],
+            face_counts,
             lab,
             out / f"textured_parts_k{k:02d}",
         )
