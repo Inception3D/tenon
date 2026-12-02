@@ -120,8 +120,20 @@ def vertex_face_pairs(faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return a[keep], b[keep]
 
 
-def clean_face_labels(labels: np.ndarray, a: np.ndarray, b: np.ndarray, max_rounds: int = 20) -> np.ndarray:
-    """Iterative fragment removal: keep each part's largest connected piece, absorb fragments into neighbors."""
+def clean_face_labels(
+    labels: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    max_rounds: int = 20,
+    min_keep: int | None = None,
+) -> np.ndarray:
+    """Iterative fragment removal over vertex-sharing face components.
+
+    When ``min_keep`` is ``None`` (default), only each part's largest connected
+    component is kept and all secondary fragments are absorbed into neighboring
+    parts. When ``min_keep`` is a positive integer, secondary components with
+    at least ``min_keep`` faces are also preserved (sliver-only cleanup).
+    """
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
 
@@ -139,7 +151,10 @@ def clean_face_labels(labels: np.ndarray, a: np.ndarray, b: np.ndarray, max_roun
         for c in np.argsort(-size, kind="stable"):
             best.setdefault(int(piece_label[c]), int(c))
         n_cc = len(size)
-        orphan = np.ones(n_cc, bool)
+        if min_keep is None:
+            orphan = np.ones(n_cc, bool)
+        else:
+            orphan = size < int(min_keep)
         orphan[list(best.values())] = False
         if not orphan.any():
             break
@@ -192,8 +207,24 @@ def build_tree(
     )
 
 
-def cut(tree: ReadoutTree, k: int) -> np.ndarray:
-    """Cut the cached Ward tree at K parts -> k=3 face vote -> fragment cleanup."""
+def cut(
+    tree: ReadoutTree,
+    k: int,
+    *,
+    clean: bool = True,
+    min_fragment_faces: int | None = None,
+) -> np.ndarray:
+    """Cut the cached Ward tree at K parts -> k=3 face vote -> optional fragment cleanup.
+
+    Args:
+        tree: Precomputed ``ReadoutTree`` from :func:`build_tree`.
+        k: Requested part count.
+        clean: If ``False``, return the raw 3-NN voxel-voted face labels without
+            fragment removal (useful when thin shells have paired inner/outer skins).
+        min_fragment_faces: When ``clean=True`` and set to a positive integer, only
+            disconnected fragments smaller than this face count are absorbed
+            (sliver-only cleanup, preserving small multi-piece parts such as keycaps).
+    """
     from agglo_cluster_custom import hc_cut
 
     if k == 1:
@@ -202,8 +233,9 @@ def cut(tree: ReadoutTree, k: int) -> np.ndarray:
         voxel_labels = hc_cut(k, tree.children, tree.n_voxels).astype(np.int64)
         labels = vote_to_faces(voxel_labels, tree.nn)
     labels = np.unique(labels, return_inverse=True)[1].astype(np.int32)
-    labels = np.unique(labels, return_inverse=True)[1]
-    return clean_face_labels(labels, tree.pair_a, tree.pair_b)
+    if not clean:
+        return labels
+    return clean_face_labels(labels, tree.pair_a, tree.pair_b, min_keep=min_fragment_faces)
 
 
 # ---------------------------------------------------------------------------

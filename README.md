@@ -103,48 +103,50 @@ checkpoints/
 
 ## 🚀 Quick Start: Predicting 3D Parts
 
+All 13 interactive inputs from the [TENON Assembly Book](https://weihanluo.ca/tenon/) are bundled under [`examples/`](examples/) (`examples/image/`, `examples/mesh/`, `examples/point_cloud/`). See [`examples/README.md`](examples/README.md) for the exact command for every example.
+
 ### 🖼️ 1. From a Single Image $\to$ Compositional 3D Parts
 Generates the 3D geometry and part co-latents once, builds a single voxel Ward hierarchy, and exports `assembled.glb`, `exploded.glb`, and individual `parts/part_###.ply` meshes for every requested $K$:
 
 ```bash
 python inference/generate_from_image.py \
-    --image path/to/object.png \
-    --out outputs/demo_image \
-    --ks 4,8,12
+    --image examples/image/industrial_robot_arm.png \
+    --out outputs/industrial_robot_arm \
+    --ks 2,4,8,12
 ```
-*(Accepts RGB or RGBA images; opaque RGB inputs are automatically background-removed via BiRefNet.)*
+*(Accepts RGB or RGBA images; opaque RGB inputs are automatically background-removed via BiRefNet. Optional readout flags: `--no-clean` for raw voxel-Ward labels on thin paired shells, or `--min-fragment-faces 300` for sliver-only cleanup on fine multi-piece parts such as keyboard keys.)*
 
 ### 🧩 2. From an Existing 3D Mesh (`.glb` / `.obj` / `.ply`) $\to$ Segmented Parts
 Segments the mesh's original faces using the co-latent Shape VAE while preserving its original materials and UVs:
 
 ```bash
 python inference/segment_mesh.py \
-    --mesh path/to/asset.glb \
-    --out outputs/demo_segment \
+    --mesh examples/mesh/crystal_chandelier.glb \
+    --out outputs/crystal_chandelier \
     --resolutions 512 \
-    --ks 2,4,6,8 \
-    --export-ks 512:8
+    --ks 9,18,35 \
+    --export-ks 512:35
 ```
-*(Outputs `res512/face_labels_kXX.npy` plus textured `res512/textured_parts_k08/{assembled,exploded}.glb`.)*
+*(Outputs `res512/face_labels_kXX.npy`, cached `res512/ward_children.npy`, and textured `res512/textured_parts_k35/{assembled,exploded}.glb`. Use `--input-frame canonical_zup` [default] for Y-up GLBs, `canonical_zup_from_zdown` for `-Z`-up meshes like `centurion_mech.glb`, or `source` for already Z-up meshes.)*
 
 ### ☁️ 3. From a Partial Point Cloud (`.ply` / `.npy` / `.npz`) $\to$ Compositional 3D Parts
 Completes the shape and extracts parts from a partial 3D scan in the canonical `[-0.5, 0.5]` object frame (requires `bash setup.sh --utonia` and the point-cloud checkpoints):
 
 ```bash
 python inference/generate_from_pointcloud.py \
-    --point-cloud path/to/partial_scan.ply \
-    --out outputs/demo_pointcloud \
-    --ks 2,4,6
+    --point-cloud examples/point_cloud/wraparound_chair.npz \
+    --out outputs/wraparound_chair \
+    --ks 2,4,8,9
 ```
 
 ### 🎨 Optional: PBR Texturing with Pretrained TRELLIS.2
-Any generated mesh (`outputs/demo_image/mesh.obj`) can be textured directly using the stock TRELLIS.2 texturing pipeline without fine-tuning:
+Any generated mesh (`outputs/industrial_robot_arm/mesh.obj`) can be textured directly using the stock TRELLIS.2 texturing pipeline without fine-tuning:
 
 ```bash
 python texture_mesh.py \
-    --mesh outputs/demo_image/mesh.obj \
-    --image path/to/object.png \
-    --out outputs/demo_image/textured.glb
+    --mesh outputs/industrial_robot_arm/mesh.obj \
+    --image examples/image/industrial_robot_arm.png \
+    --out outputs/industrial_robot_arm/textured.glb
 ```
 
 ---
@@ -153,6 +155,7 @@ python texture_mesh.py \
 
 ```text
 tenon/
+├── examples/                        # All 13 Assembly Book inputs (image/, mesh/, point_cloud/) — see examples/README.md
 ├── inference/                       # Prediction entrypoints (image, mesh, point cloud) & readout/remesh
 │   ├── generate_from_image.py       # Single image -> 3D parts
 │   ├── segment_mesh.py              # Existing 3D mesh -> segmented parts (materials preserved)

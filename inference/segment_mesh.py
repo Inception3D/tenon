@@ -123,6 +123,19 @@ def export_textured(geoms, F_counts, labels: np.ndarray, out_dir: Path, explosio
         tmp.replace(out_dir / name)
 
 
+def to_vae_frame(V: np.ndarray, input_frame: str) -> np.ndarray:
+    """Rotate normalized mesh vertices into the VAE's canonical Z-up inference frame."""
+    if input_frame == "canonical_zup":
+        vin = V[:, [0, 2, 1]] * np.array([1.0, -1.0, 1.0], dtype=np.float32)
+    elif input_frame == "canonical_zup_from_zdown":
+        vin = V * np.array([1.0, -1.0, -1.0], dtype=np.float32)
+    elif input_frame == "source":
+        vin = V
+    else:
+        raise ValueError(f"Unsupported input_frame: {input_frame!r}")
+    return np.ascontiguousarray(vin, dtype=np.float32)
+
+
 def _cache_matches(
     info_path: Path,
     mesh: Path,
@@ -131,8 +144,9 @@ def _cache_matches(
     run: Path,
     step: int,
     weights: str,
+    input_frame: str,
 ) -> bool:
-    """Return True if an existing res*/info.json matches the current mesh and checkpoint."""
+    """Return True if an existing res*/info.json matches the current mesh, frame, and checkpoint."""
     if not info_path.is_file():
         return False
     try:
@@ -144,6 +158,7 @@ def _cache_matches(
         or info.get("faces") != int(n_faces)
         or info.get("step") != step
         or info.get("weights") != weights
+        or info.get("input_frame", "source") != input_frame
     ):
         return False
     try:
@@ -170,13 +185,44 @@ def _cut_from_cached_tree(out: Path, n_faces: int, missing_ks: list[int]) -> boo
     return True
 
 
+def _parse_export_ks(raw: str, resolutions: list[int]) -> list[tuple[int, int]]:
+    items: list[tuple[int, int]] = []
+    for token in raw.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if ":" in token:
+            r_str, k_str = token.split(":", 1)
+            items.append((int(r_str), int(k_str)))
+        else:
+            k_val = int(token)
+            for res in resolutions:
+                items.append((res, k_val))
+    return items
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mesh", required=True, type=Path, help="Input mesh (.glb, .obj, or .ply)")
     parser.add_argument("--out", required=True, type=Path, help="Output directory")
     parser.add_argument("--resolutions", default="512", help="Comma-separated dual-grid resolutions (e.g. 512 or 512,1024)")
     parser.add_argument("--ks", default=",".join(map(str, range(2, 17))), help="Comma-separated part counts K to cut")
-    parser.add_argument("--export-ks", default="", help="res:K list for textured GLB export, e.g. 512:8")
+    parser.add_argument(
+        "--export-ks",
+        default="",
+        help="Comma-separated res:K (e.g. 512:8) or bare K (e.g. 8) list for textured GLB export",
+    )
+    parser.add_argument(
+        "--input-frame",
+        choices=("canonical_zup", "canonical_zup_from_zdown", "source"),
+        default="canonical_zup",
+        help=(
+            "Coordinate transform applied for VAE inference (exported meshes/labels stay in the source frame): "
+            "'canonical_zup' rotates standard Y-up GLBs to Z-up (default); "
+            "'canonical_zup_from_zdown' flips -Z-up meshes to Z-up; "
+            "'source' leaves coordinates unchanged."
+        ),
+    )
     parser.add_argument("--run", type=Path, default=DEFAULT_RUN, help="TENON VAE checkpoint directory")
     parser.add_argument("--step", type=int, default=100000, help="VAE checkpoint step")
     parser.add_argument("--weights", choices=("ema", "raw"), default="ema")
@@ -185,17 +231,19 @@ def main() -> int:
 
     resolutions = [int(r) for r in args.resolutions.split(",") if r.strip()]
     ks = sorted({int(k) for k in args.ks.split(",") if k.strip()})
-    export_items = [
-        tuple(int(x) for x in item.split(":"))
-        for item in args.export_ks.split(",")
-        if item.strip()
-    ]
+    export_items = _parse_export_ks(args.export_ks, resolutions)
     if any(k < 1 for k in ks) or any(k < 1 for _, k in export_items):
         raise ValueError("All requested K values must be >= 1")
 
     geoms, V, F, center, scale = load_scene(args.mesh)
-    centroids = V[F].mean(1)
-    print(f"[mesh] {args.mesh.name}: {len(geoms)} geometries, {len(F):,} faces", flush=True)
+    V_vae = to_vae_frame(V, args.input_frame)
+    F = np.ascontiguousarray(F, dtype=np.int64)
+    centroids_vae = V_vae[F].mean(1)
+    print(
+        f"[mesh] {args.mesh.name}: {len(geoms)} geometries, {len(F):,} faces "
+        f"(input_frame={args.input_frame})",
+        flush=True,
+    )
 
     models = None
     for res in resolutions:
@@ -203,7 +251,9 @@ def main() -> int:
         out.mkdir(parents=True, exist_ok=True)
         needed_ks = sorted(set(ks) | {k for r, k in export_items if r == res})
         info_path = out / "info.json"
-        if not args.overwrite and _cache_matches(info_path, args.mesh, len(F), res, args.run, args.step, args.weights):
+        if not args.overwrite and _cache_matches(
+            info_path, args.mesh, len(F), res, args.run, args.step, args.weights, args.input_frame
+        ):
             missing_ks = [k for k in needed_ks if not (out / f"face_labels_k{k:02d}.npy").is_file()]
             if not missing_ks:
                 print(f"[res{res}] done already (all requested K present)", flush=True)
@@ -218,7 +268,7 @@ def main() -> int:
                     stale.unlink()
 
         t = time.time()
-        n_vox = dual_grid(V, F, res, out / "grid.vxz")
+        n_vox = dual_grid(V_vae, F, res, out / "grid.vxz")
         if models is None:
             models, _, _ = readout.build_vae_models(args.run, args.step, args.weights)
         models["decoder"].set_resolution(res)
@@ -228,12 +278,12 @@ def main() -> int:
         peak = torch.cuda.max_memory_allocated() / 2**30
         del vertices, intersected
         torch.cuda.empty_cache()
-        feature, stats = readout.project_to_faces((coords + offsets) / res - 0.5, emb, centroids, 3)
+        feature, stats = readout.project_to_faces((coords + offsets) / res - 0.5, emb, centroids_vae, 3)
         del emb
         t_ward = time.time()
         from agglo_cluster_custom import hc_cut, ward_tree
 
-        graph, pieces = readout.spatial_adjacency(welded_faces(V, F), centroids)
+        graph, pieces = readout.spatial_adjacency(welded_faces(V_vae, F), centroids_vae)
         children, distances = ward_tree(feature, graph, return_distance=True)
         cuts = {k: hc_cut(k, children, len(F)).astype(np.int32) for k in needed_ks}
         export_obj_atomic(out / "mesh.obj", V, F)
@@ -246,6 +296,7 @@ def main() -> int:
         info = {
             "mesh": str(args.mesh.expanduser().resolve()),
             "resolution": res,
+            "input_frame": args.input_frame,
             "faces": int(len(F)),
             "voxels": n_vox,
             "pieces_after_weld": int(pieces),
@@ -270,7 +321,9 @@ def main() -> int:
         out = args.out / f"res{res}"
         label_path = out / f"face_labels_k{k:02d}.npy"
         if not label_path.is_file():
-            if _cache_matches(out / "info.json", args.mesh, len(F), res, args.run, args.step, args.weights):
+            if _cache_matches(
+                out / "info.json", args.mesh, len(F), res, args.run, args.step, args.weights, args.input_frame
+            ):
                 _cut_from_cached_tree(out, len(F), [k])
         if not label_path.is_file():
             raise FileNotFoundError(

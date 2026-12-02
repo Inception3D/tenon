@@ -102,6 +102,17 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--ward-threads", type=int, default=4)
     parser.add_argument("--explosion", type=float, default=0.25)
+    parser.add_argument(
+        "--no-clean",
+        action="store_true",
+        help="Skip fragment cleanup (raw 3-NN voxel-Ward vote; useful for thin paired shell skins)",
+    )
+    parser.add_argument(
+        "--min-fragment-faces",
+        type=int,
+        default=None,
+        help="Sliver-only cleanup threshold: keep disconnected components with >= N faces (e.g. 300 for fine keys)",
+    )
     args = parser.parse_args()
 
     ks = sorted({int(x) for x in args.ks.split(",") if x.strip()})
@@ -186,7 +197,13 @@ def main() -> int:
         meshes, part_embedding = infer_partflow.decode_keep_coords(dataset, latent)
         mesh = meshes[0]
         selected = part_embedding.coords[:, 0] == 0
-        embedding = F.normalize(part_embedding.feats[selected].float(), dim=-1).cpu().numpy()
+        selected_rows = torch.nonzero(selected, as_tuple=True)[0]
+        embedding = np.empty((len(selected_rows), part_embedding.feats.shape[1]), dtype=np.float32)
+        for start in range(0, len(selected_rows), 262144):
+            stop = min(start + 262144, len(selected_rows))
+            chunk = part_embedding.feats[selected_rows[start:stop]].float()
+            embedding[start:stop] = F.normalize(chunk, dim=-1).cpu().numpy()
+            del chunk
         raw_vertices = mesh.vertices.detach().cpu().numpy().astype(np.float32)
         raw_faces = mesh.faces.detach().cpu().numpy().astype(np.int64)
     del trainer, dataset, denoiser, cond, noise, latent, meshes, part_embedding
@@ -206,7 +223,12 @@ def main() -> int:
     del embedding
     produced = {}
     for k in ks:
-        labels = readout.cut(tree, k)
+        labels = readout.cut(
+            tree,
+            k,
+            clean=not args.no_clean,
+            min_fragment_faces=args.min_fragment_faces,
+        )
         np.save(out_dir / f"face_labels_k{k:02d}.npy", labels)
         export_part_meshes(remesh_v, remesh_f, labels, out_dir / f"k{k:02d}", explosion=args.explosion)
         produced[str(k)] = int(len(np.unique(labels)))
@@ -217,6 +239,8 @@ def main() -> int:
         "n_sparse_voxels": int(len(coords_cpu)),
         "n_raw_vertices": int(len(raw_vertices)),
         "n_remesh_faces": int(len(remesh_f)),
+        "clean": not args.no_clean,
+        "min_fragment_faces": args.min_fragment_faces,
         "produced_parts": produced,
     }
     (out_dir / "info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
