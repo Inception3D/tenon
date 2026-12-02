@@ -65,11 +65,13 @@ def main() -> int:
 
     print(f"[mesh] {len(mesh.vertices):,} verts / {len(mesh.faces):,} faces", flush=True)
 
-    img = Image.open(args.image)
-    if img.mode != "RGBA":
-        img = img.convert("RGBA")
+    with Image.open(args.image) as opened:
+        img = opened.convert("RGBA")
     needs_rembg = int(np.array(img)[..., 3].min()) >= 250
-    print(f"[image] {img.size} preprocess={needs_rembg}", flush=True)
+    if needs_rembg:
+        # Force background removal even if an opaque PNG has near-255 alpha noise (e.g. 254).
+        img = img.convert("RGB")
+    print(f"[image] {img.size} mode={img.mode} rembg={needs_rembg}", flush=True)
 
     t0 = time.time()
     pipe = Trellis2TexturingPipeline.from_pretrained(args.pipeline, config_file="texturing_pipeline.json")
@@ -81,7 +83,7 @@ def main() -> int:
         mesh,
         img,
         seed=args.seed,
-        preprocess_image=needs_rembg,
+        preprocess_image=True,
         resolution=args.resolution,
         texture_size=args.texture_size,
         tex_slat_sampler_params={"steps": args.steps, "guidance_strength": args.guidance},
