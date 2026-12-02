@@ -343,6 +343,8 @@ def spatial_adjacency(faces: np.ndarray, centroids: np.ndarray, k: int = 32, per
     from scipy.spatial import cKDTree
 
     n = len(faces)
+    if n <= 1:
+        return coo_matrix((n, n), dtype=np.int8).tocsr(), n
     e = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), 1)
     own = np.tile(np.arange(n), 3)
     o = np.lexsort((e[:, 1], e[:, 0]))
@@ -357,34 +359,43 @@ def spatial_adjacency(faces: np.ndarray, centroids: np.ndarray, k: int = 32, per
         return graph, 1
     rng = np.random.default_rng(seed)
     tree = cKDTree(centroids)
+    k_eff = min(max(int(k), 1), n)
     rows = []
     for p in range(n_pieces):
         idx = np.flatnonzero(piece == p)
         q = idx if len(idx) <= per_piece else rng.choice(idx, per_piece, replace=False)
-        d, j = tree.query(centroids[q], k=min(k, n), workers=min(8, os.cpu_count() or 1))
+        d, j = tree.query(centroids[q], k=k_eff, workers=min(8, os.cpu_count() or 1))
+        d = np.asarray(d).reshape(len(q), k_eff)
+        j = np.asarray(j).reshape(len(q), k_eff)
         other = piece[j] != p
-        rows.append(
-            np.c_[
-                np.minimum(p, piece[j][other]),
-                np.maximum(p, piece[j][other]),
-                d[other],
-                np.repeat(q, d.shape[1]).reshape(d.shape)[other],
-                j[other],
-            ]
-        )
-    R = np.concatenate(rows)
-    R = R[np.lexsort((R[:, 2], R[:, 1], R[:, 0]))]
-    R = R[np.r_[True, np.any(R[1:, :2] != R[:-1, :2], 1)]]
-    closest = {(int(r[0]), int(r[1])): (int(r[3]), int(r[4])) for r in R}
-    mst = minimum_spanning_tree(
-        coo_matrix(
-            (R[:, 2] + 1e-9, (R[:, 0].astype(int), R[:, 1].astype(int))),
-            shape=(n_pieces, n_pieces),
-        )
-    ).tocoo()
-    pairs = [closest[(min(i, j), max(i, j))] for i, j in zip(mst.row, mst.col)]
-    union = coo_matrix((np.ones(len(mst.row)), (mst.row, mst.col)), shape=(n_pieces, n_pieces))
-    n_groups, group = connected_components(union, directed=False)
+        if np.any(other):
+            rows.append(
+                np.c_[
+                    np.minimum(p, piece[j][other]),
+                    np.maximum(p, piece[j][other]),
+                    d[other],
+                    np.repeat(q, k_eff).reshape(d.shape)[other],
+                    j[other],
+                ]
+            )
+    if rows:
+        R = np.concatenate(rows)
+        R = R[np.lexsort((R[:, 2], R[:, 1], R[:, 0]))]
+        R = R[np.r_[True, np.any(R[1:, :2] != R[:-1, :2], 1)]]
+        closest = {(int(r[0]), int(r[1])): (int(r[3]), int(r[4])) for r in R}
+        mst = minimum_spanning_tree(
+            coo_matrix(
+                (R[:, 2] + 1e-9, (R[:, 0].astype(int), R[:, 1].astype(int))),
+                shape=(n_pieces, n_pieces),
+            )
+        ).tocoo()
+        pairs = [closest[(min(i, j), max(i, j))] for i, j in zip(mst.row, mst.col)]
+        union = coo_matrix((np.ones(len(mst.row)), (mst.row, mst.col)), shape=(n_pieces, n_pieces))
+        n_groups, group = connected_components(union, directed=False)
+    else:
+        pairs = []
+        n_groups = n_pieces
+        group = np.arange(n_pieces)
     face_group = group[piece]
     while n_groups > 1:
         inside = np.flatnonzero(face_group == face_group[0])

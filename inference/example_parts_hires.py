@@ -168,55 +168,10 @@ def remesh(vertices, faces, resolution, decimation_target):
 
 
 def spatial_adjacency(faces, centroids, k=32, per_piece=5000, seed=0):
-    """Shared-edge face adjacency whose detached pieces are linked SPATIALLY.
+    """Shared-edge face adjacency whose detached pieces are linked by a Euclidean MST."""
+    from inference.readout import spatial_adjacency as _spatial_adjacency
 
-    The remesh detaches thin and enclosed geometry into separate pieces. The extractor's repair
-    (_repaired_face_adjacency) chains them in piece-index order, so a floating fragment's only graph
-    neighbours are arbitrary pieces, often across the object, and Ward hands it to a far part. Here
-    the pieces are joined by a Euclidean minimum spanning tree (each edge = the closest face pair,
-    from a k-NN search), so a fragment can only merge into a part it is next to. Groups the k-NN
-    search leaves apart are joined at their closest face pair.
-    """
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components, minimum_spanning_tree
-    from scipy.spatial import cKDTree
-
-    n = len(faces)
-    e = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), 1)
-    own = np.tile(np.arange(n), 3)
-    o = np.lexsort((e[:, 1], e[:, 0])); e, own = e[o], own[o]
-    same = np.all(e[1:] == e[:-1], 1)
-    a, b = own[:-1][same], own[1:][same]
-    graph = coo_matrix((np.ones(2 * len(a), np.int8), (np.r_[a, b], np.r_[b, a])), shape=(n, n)).tocsr()
-    n_pieces, piece = connected_components(graph, directed=False)
-    if n_pieces == 1:
-        return graph, 1
-    rng = np.random.default_rng(seed); tree = cKDTree(centroids); rows = []
-    for p in range(n_pieces):
-        idx = np.flatnonzero(piece == p)
-        q = idx if len(idx) <= per_piece else rng.choice(idx, per_piece, replace=False)
-        d, j = tree.query(centroids[q], k=min(k, n), workers=8)
-        other = piece[j] != p
-        rows.append(np.c_[np.minimum(p, piece[j][other]), np.maximum(p, piece[j][other]), d[other],
-                          np.repeat(q, d.shape[1]).reshape(d.shape)[other], j[other]])
-    R = np.concatenate(rows); R = R[np.lexsort((R[:, 2], R[:, 1], R[:, 0]))]
-    R = R[np.r_[True, np.any(R[1:, :2] != R[:-1, :2], 1)]]                # closest pair per piece pair
-    closest = {(int(r[0]), int(r[1])): (int(r[3]), int(r[4])) for r in R}
-    mst = minimum_spanning_tree(coo_matrix((R[:, 2] + 1e-9, (R[:, 0].astype(int), R[:, 1].astype(int))),
-                                           shape=(n_pieces, n_pieces))).tocoo()
-    pairs = [closest[(min(i, j), max(i, j))] for i, j in zip(mst.row, mst.col)]
-    union = coo_matrix((np.ones(len(mst.row)), (mst.row, mst.col)), shape=(n_pieces, n_pieces))
-    n_groups, group = connected_components(union, directed=False)
-    face_group = group[piece]
-    while n_groups > 1:                                                     # join the leftover groups
-        inside = np.flatnonzero(face_group == face_group[0]); outside = np.flatnonzero(face_group != face_group[0])
-        d, j = cKDTree(centroids[outside]).query(centroids[inside], workers=8)
-        i = int(np.argmin(d)); pairs.append((int(inside[i]), int(outside[j[i]])))
-        face_group[face_group == face_group[outside[j[i]]]] = face_group[0]
-        n_groups -= 1
-    pa, pb = np.array(pairs).T
-    graph = graph + coo_matrix((np.ones(2 * len(pa), np.int8), (np.r_[pa, pb], np.r_[pb, pa])), shape=(n, n)).tocsr()
-    return graph, n_pieces
+    return _spatial_adjacency(faces, centroids, k=k, per_piece=per_piece, seed=seed)
 
 
 def ward_cuts(vertices_yup, faces, raw_vertices, embedding, ks, repair="spatial", tree_out=None):

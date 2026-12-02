@@ -123,6 +123,53 @@ def export_textured(geoms, F_counts, labels: np.ndarray, out_dir: Path, explosio
         tmp.replace(out_dir / name)
 
 
+def _cache_matches(
+    info_path: Path,
+    mesh: Path,
+    n_faces: int,
+    res: int,
+    run: Path,
+    step: int,
+    weights: str,
+) -> bool:
+    """Return True if an existing res*/info.json matches the current mesh and checkpoint."""
+    if not info_path.is_file():
+        return False
+    try:
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if (
+        info.get("resolution") != res
+        or info.get("faces") != int(n_faces)
+        or info.get("step") != step
+        or info.get("weights") != weights
+    ):
+        return False
+    try:
+        same_mesh = Path(info["mesh"]).expanduser().resolve() == mesh.expanduser().resolve()
+        same_run = Path(info["run"]).expanduser().resolve() == run.expanduser().resolve()
+    except (KeyError, TypeError, OSError):
+        return False
+    return same_mesh and same_run
+
+
+def _cut_from_cached_tree(out: Path, n_faces: int, missing_ks: list[int]) -> bool:
+    """Cut missing K values from cached ward_children.npy if present and valid."""
+    tree_path = out / "ward_children.npy"
+    if not tree_path.is_file():
+        return False
+    children = np.load(tree_path)
+    if children.shape != (max(n_faces - 1, 0), 2):
+        return False
+    from agglo_cluster_custom import hc_cut
+
+    for k in missing_ks:
+        lab = hc_cut(k, children, n_faces).astype(np.int32)
+        np.save(out / f"face_labels_k{k:02d}.npy", lab)
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mesh", required=True, type=Path, help="Input mesh (.glb, .obj, or .ply)")
@@ -133,20 +180,43 @@ def main() -> int:
     parser.add_argument("--run", type=Path, default=DEFAULT_RUN, help="TENON VAE checkpoint directory")
     parser.add_argument("--step", type=int, default=100000, help="VAE checkpoint step")
     parser.add_argument("--weights", choices=("ema", "raw"), default="ema")
+    parser.add_argument("--overwrite", action="store_true", help="Recompute even if cached outputs already exist")
     args = parser.parse_args()
 
-    ks = [int(k) for k in args.ks.split(",") if k.strip()]
+    resolutions = [int(r) for r in args.resolutions.split(",") if r.strip()]
+    ks = sorted({int(k) for k in args.ks.split(",") if k.strip()})
+    export_items = [
+        tuple(int(x) for x in item.split(":"))
+        for item in args.export_ks.split(",")
+        if item.strip()
+    ]
+    if any(k < 1 for k in ks) or any(k < 1 for _, k in export_items):
+        raise ValueError("All requested K values must be >= 1")
+
     geoms, V, F, center, scale = load_scene(args.mesh)
     centroids = V[F].mean(1)
     print(f"[mesh] {args.mesh.name}: {len(geoms)} geometries, {len(F):,} faces", flush=True)
 
     models = None
-    for res in [int(r) for r in args.resolutions.split(",") if r.strip()]:
+    for res in resolutions:
         out = args.out / f"res{res}"
         out.mkdir(parents=True, exist_ok=True)
-        if (out / "info.json").is_file():
-            print(f"[res{res}] done already", flush=True)
-            continue
+        needed_ks = sorted(set(ks) | {k for r, k in export_items if r == res})
+        info_path = out / "info.json"
+        if not args.overwrite and _cache_matches(info_path, args.mesh, len(F), res, args.run, args.step, args.weights):
+            missing_ks = [k for k in needed_ks if not (out / f"face_labels_k{k:02d}.npy").is_file()]
+            if not missing_ks:
+                print(f"[res{res}] done already (all requested K present)", flush=True)
+                continue
+            if _cut_from_cached_tree(out, len(F), missing_ks):
+                print(f"[res{res}] cut missing K from cached Ward tree: {missing_ks}", flush=True)
+                continue
+            print(f"[res{res}] missing K {missing_ks} (no cached ward_children.npy); recomputing...", flush=True)
+        elif info_path.is_file():
+            for stale in list(out.glob("face_labels_k*.npy")) + [out / "ward_children.npy"]:
+                if stale.is_file():
+                    stale.unlink()
+
         t = time.time()
         n_vox = dual_grid(V, F, res, out / "grid.vxz")
         if models is None:
@@ -165,14 +235,16 @@ def main() -> int:
 
         graph, pieces = readout.spatial_adjacency(welded_faces(V, F), centroids)
         children, distances = ward_tree(feature, graph, return_distance=True)
-        cuts = {k: hc_cut(k, children, len(F)).astype(np.int32) for k in ks}
+        cuts = {k: hc_cut(k, children, len(F)).astype(np.int32) for k in needed_ks}
         export_obj_atomic(out / "mesh.obj", V, F)
+        tree_dtype = np.int32 if 2 * len(F) < 2**31 else np.int64
+        np.save(out / "ward_children.npy", children.astype(tree_dtype))
         for k, lab in cuts.items():
             np.save(out / f"face_labels_k{k:02d}.npy", lab)
         np.save(out / "ward_merge_costs.npy", distances[-64:])
         (out / "grid.vxz").unlink()
         info = {
-            "mesh": str(args.mesh),
+            "mesh": str(args.mesh.expanduser().resolve()),
             "resolution": res,
             "faces": int(len(F)),
             "voxels": n_vox,
@@ -182,26 +254,34 @@ def main() -> int:
             "seconds": round(time.time() - t, 1),
             "ward_seconds": round(time.time() - t_ward, 1),
             "normalize": {"center": center.tolist(), "scale": scale},
-            "run": str(args.run),
+            "run": str(args.run.expanduser().resolve()),
             "step": args.step,
             "weights": args.weights,
             "geometry_face_counts": [int(len(g.faces)) for g in geoms],
         }
-        (out / "info.json").write_text(json.dumps(info, indent=1) + "\n")
+        info_path.write_text(json.dumps(info, indent=1) + "\n")
         print(
             f"[res{res}] {n_vox:,} voxels, peak {peak:.1f} GB, {pieces} pieces, "
             f"{info['seconds']}s (Ward {info['ward_seconds']}s)",
             flush=True,
         )
 
-    for item in [x for x in args.export_ks.split(",") if x.strip()]:
-        res, k = (int(x) for x in item.split(":"))
-        lab = np.load(args.out / f"res{res}" / f"face_labels_k{k:02d}.npy")
+    for res, k in export_items:
+        out = args.out / f"res{res}"
+        label_path = out / f"face_labels_k{k:02d}.npy"
+        if not label_path.is_file():
+            if _cache_matches(out / "info.json", args.mesh, len(F), res, args.run, args.step, args.weights):
+                _cut_from_cached_tree(out, len(F), [k])
+        if not label_path.is_file():
+            raise FileNotFoundError(
+                f"Missing {label_path}. Include {res} in --resolutions to compute labels for res{res}."
+            )
+        lab = np.load(label_path)
         export_textured(
             geoms,
             [len(g.faces) for g in geoms],
             lab,
-            args.out / f"res{res}" / f"textured_parts_k{k:02d}",
+            out / f"textured_parts_k{k:02d}",
         )
         print(f"[export] res{res} K={k}", flush=True)
     return 0
