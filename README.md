@@ -15,7 +15,7 @@
 
 Official PyTorch implementation of **TENON** (*Structured Co-Latents for Compositional 3D Generation*).
 
-Given a **single image**, a **3D mesh**, or a **partial point cloud**, TENON predicts a complete 3D shape decomposed into semantic/functional parts at **any requested granularity $K$** in a single forward pass—cutting a cached connectivity-constrained Ward hierarchy in seconds without re-running generation.
+Given a **single image**, a **3D mesh**, or a **partial point cloud**, TENON predicts a complete 3D shape decomposed into parts at **any requested granularity $K$** in a single forward pass—cutting a cached connectivity-constrained Ward hierarchy in seconds without re-running generation.
 
 ---
 
