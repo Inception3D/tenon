@@ -37,7 +37,7 @@
     "name": "PointCloudConditionedSparseStructureLatent",
     "args": {
       "min_aesthetic_score": 4.5,
-      "pretrained_ss_dec": "microsoft/TRELLIS.2-4B/ckpts/ss_dec_conv3d_16l8_fp16",
+      "pretrained_ss_dec": "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16",
       "partial_pcd_key": "partial_pcd",
       "partial_pcd_num_views": 8,
       "partial_pcd_grid_size": 0.01,

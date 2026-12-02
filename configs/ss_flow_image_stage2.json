@@ -25,7 +25,7 @@
       "min_aesthetic_score": 4.5,
       "image_size": 512,
       "only_instances": null,
-      "pretrained_ss_dec": "microsoft/TRELLIS.2-4B/ckpts/ss_dec_conv3d_16l8_fp16"
+      "pretrained_ss_dec": "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16"
     }
   },
   "trainer": {

@@ -68,7 +68,7 @@ huggingface-cli download weihan1/tenon_checkpoints \
     --local-dir checkpoints
 ```
 
-Public pretrained backbones (`microsoft/TRELLIS.2-4B` and `camenduru/dinov3-vitl16-pretrain-lvd1689m`) are fetched automatically from Hugging Face on first use. For point-cloud models, `bash setup.sh --utonia` automatically downloads `utonia.pth` from [`Pointcept/utonia`](https://huggingface.co/Pointcept/utonia) into `checkpoints/pretrained/utonia.pth`.
+Public pretrained backbones (`microsoft/TRELLIS.2-4B`, `microsoft/TRELLIS-image-large`, and `camenduru/dinov3-vitl16-pretrain-lvd1689m`) are fetched automatically from Hugging Face on first use. For point-cloud models, `bash setup.sh --utonia` automatically downloads `utonia.pth` from [`Pointcept/utonia`](https://huggingface.co/Pointcept/utonia) into `checkpoints/pretrained/utonia.pth`.
 
 ```text
 checkpoints/

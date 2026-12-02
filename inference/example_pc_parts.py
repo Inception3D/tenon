@@ -184,8 +184,10 @@ class _LightweightSSDecoder:
             self.std = None
         self.pretrained_ss_dec = args.get(
             "pretrained_ss_dec",
-            "microsoft/TRELLIS.2-4B/ckpts/ss_dec_conv3d_16l8_fp16",
+            "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16",
         )
+        if self.pretrained_ss_dec == "microsoft/TRELLIS.2-4B/ckpts/ss_dec_conv3d_16l8_fp16":
+            self.pretrained_ss_dec = "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16"
         self.ss_dec_path = args.get("ss_dec_path")
         self.ss_dec_ckpt = args.get("ss_dec_ckpt")
         self.ss_dec = None
