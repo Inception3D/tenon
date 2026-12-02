@@ -64,7 +64,9 @@ hf download weihan1/tenon_checkpoints --local-dir checkpoints
 
 # Or download only mesh segmentation + single-image generation
 hf download weihan1/tenon_checkpoints \
-    --include "vae_512/*" "ss_flow_image_stage2/*" "shape_flow_image/*" \
+    --include "vae_512/*" \
+    --include "ss_flow_image_stage2/*" \
+    --include "shape_flow_image/*" \
     --local-dir checkpoints
 ```
 
