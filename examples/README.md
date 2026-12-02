@@ -19,12 +19,16 @@ python inference/generate_from_image.py \
     --out outputs/industrial_robot_arm \
     --ks 2,4,8,12
 
-# 2. Slimline Laptop (K = 2, 3, 8, 80; sliver-only cleanup preserves small keycaps)
+# 2. Slimline Laptop — standard global cuts (K = 2, 3, 8)
 python inference/generate_from_image.py \
     --image examples/image/slimline_laptop.png \
     --out outputs/slimline_laptop \
-    --ks 2,3,8,80 \
+    --ks 2,3,8 \
     --min-fragment-faces 300
+
+# 2b. Slimline Laptop — website individual-keycap reproduction (K = 2, 3, 8 + fine keys)
+python examples/reproduce_website_laptop.py \
+    --out outputs/slimline_laptop_website
 
 # 3. Vintage Race Car (K = 5, 7, 12)
 python inference/generate_from_image.py \
@@ -40,7 +44,7 @@ python inference/generate_from_image.py \
     --no-clean
 ```
 
-*(Note: on the project website, the fine `K=81` Slimline Laptop display variant additionally applied a one-off display cleanup; the command above produces the pure, unedited model readout across `K=2..80`. Any generated `mesh.obj` can optionally be textured with `python texture_mesh.py --mesh outputs/<name>/mesh.obj --image examples/image/<file> --out outputs/<name>/textured.glb`.)*
+*(Note: `examples/reproduce_website_laptop.py` isolates the website-only fine-keyboard post-processing—mixed-depth `K=2`/`K=150` readout, overlapping keycap-skin regrouping, and bounded per-key fairing—while keeping `inference/generate_from_image.py` completely general; pass `--texture` to also run stock TRELLIS.2 PBR texturing. Any generated `mesh.obj` can also be textured with `python texture_mesh.py --mesh outputs/<name>/mesh.obj --image examples/image/<file> --out outputs/<name>/textured.glb`.)*
 
 ---
 
