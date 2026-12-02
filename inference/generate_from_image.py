@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Generate a compositional 3D asset (separate parts) from a single input image.
+
+Runs TENON's paper pipeline:
+  image -> sparse-structure flow (32^3 coords)
+        -> co-latent shape flow (12 steps, cfg 7.5)
+        -> co-latent VAE decoder (mesh + per-voxel part embeddings)
+        -> narrow-band dual contouring remesh (512^3)
+        -> 26-neighbor voxel Ward hierarchy (built ONCE)
+        -> per-K cut + k=3 face vote + fragment removal
+        -> exports assembled.glb, exploded.glb, and per-part PLYs for each requested K.
+
+Example:
+  python inference/generate_from_image.py \
+      --image path/to/object.png \
+      --out outputs/demo_image \
+      --ks 4,8,12
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import os
+import sys
+from pathlib import Path
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("OMP_NUM_THREADS", "8")
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def export_part_meshes(
+    vertices,
+    faces,
+    labels,
+    out_dir: Path,
+    explosion: float = 0.25,
+) -> None:
+    import numpy as np
+    import torch
+    import trimesh
+    from trellis2.trainers.vae.shape_vae_part import _part_id_to_rgb
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    uniq, inv = np.unique(labels, return_inverse=True)
+    k = len(uniq)
+    counts = np.bincount(inv, minlength=k)
+    order = np.argsort(-counts)
+    rank = np.empty_like(order)
+    rank[order] = np.arange(k)
+    palette = (_part_id_to_rgb(torch.arange(k)).detach().cpu().numpy().clip(0, 1) * 255).astype(np.uint8)
+
+    center = 0.5 * (vertices.min(axis=0) + vertices.max(axis=0))
+    extent = float(np.ptp(vertices, axis=0).max()) or 1.0
+    assembled = trimesh.Scene()
+    exploded = trimesh.Scene()
+    parts_dir = out_dir / "parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+
+    for p in range(k):
+        sel_faces = faces[inv == p]
+        used, f_inv = np.unique(sel_faces.reshape(-1), return_inverse=True)
+        v_sub = vertices[used]
+        f_sub = f_inv.reshape(-1, 3)
+        part_mesh = trimesh.Trimesh(vertices=v_sub, faces=f_sub, process=False)
+        color = palette[rank[p]].tolist() + [255]
+        part_mesh.visual.material = trimesh.visual.material.PBRMaterial(
+            baseColorFactor=color, doubleSided=True, metallicFactor=0.0, roughnessFactor=0.55
+        )
+        part_mesh.export(parts_dir / f"part_{rank[p]:03d}.ply")
+        name = f"part_{rank[p]:03d}"
+        assembled.add_geometry(part_mesh, node_name=name, geom_name=name)
+        direction = v_sub.mean(axis=0) - center
+        norm = float(np.linalg.norm(direction))
+        shift = (direction / norm if norm > 1e-8 * extent else np.array([0.0, 1.0, 0.0])) * explosion * extent
+        tf = np.eye(4)
+        tf[:3, 3] = shift
+        exploded.add_geometry(part_mesh, node_name=name, geom_name=name, transform=tf)
+
+    assembled.export(out_dir / "assembled.glb", file_type="glb")
+    exploded.export(out_dir / "exploded.glb", file_type="glb")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--image", type=Path, required=True, help="Input RGB or RGBA image")
+    parser.add_argument("--out", type=Path, required=True, help="Output directory")
+    parser.add_argument("--ks", default="4,8", help="Comma-separated part counts to extract from the shared Ward tree")
+    parser.add_argument("--ss-checkpoint", type=Path,
+                        default=REPO_ROOT / "checkpoints/ss_flow_image_stage2/ckpts/denoiser_ema0.9999_step0050000.pt")
+    parser.add_argument("--partflow-run", type=Path, default=REPO_ROOT / "checkpoints/shape_flow_image")
+    parser.add_argument("--partflow-step", type=int, default=250000)
+    parser.add_argument("--vae-run", type=Path, default=REPO_ROOT / "checkpoints/vae_512")
+    parser.add_argument("--steps", type=int, default=12)
+    parser.add_argument("--cfg", type=float, default=7.5)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--ward-threads", type=int, default=4)
+    parser.add_argument("--explosion", type=float, default=0.25)
+    args = parser.parse_args()
+
+    ks = sorted({int(x) for x in args.ks.split(",") if x.strip()})
+    if not ks or min(ks) < 1:
+        raise SystemExit("--ks must contain positive integers")
+    os.environ["TENON_VAE_RUN"] = str(args.vae_run.expanduser().resolve())
+
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from PIL import Image
+    from trellis2.modules.sparse import SparseTensor
+    from trellis2.pipelines import Trellis2ImageTo3DPipeline, samplers
+    from inference import example_parts, infer_partflow, readout
+    from inference.remesh import (
+        export_obj_atomic,
+        prepare_decoded_mesh_like_example,
+        remesh_like_example,
+    )
+
+    out_dir = args.out.expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Sparse structure (image -> 32^3 active coords)
+    print("[1/4] Generating sparse structure...", flush=True)
+    pipe = Trellis2ImageTo3DPipeline.from_pretrained("microsoft/TRELLIS.2-4B")
+    ss_ckpt = example_parts._resolve_ss_ckpt(str(args.ss_checkpoint.expanduser().resolve()))
+    example_parts._load_ss_ckpt(pipe, ss_ckpt)
+    pipe.cuda()
+    with Image.open(args.image) as src_img:
+        src_img = src_img.copy()
+    with torch.inference_mode():
+        with torch.autocast(device_type="cuda", dtype=torch.float16):
+            processed = pipe.preprocess_image(src_img)
+        torch.manual_seed(args.seed)
+        cond_ss = pipe.get_cond([processed], 512)
+        coords = pipe.sample_sparse_structure(cond_ss, 32, 1, {})
+    coords_cpu = coords.detach().to("cpu", torch.int32)
+    processed.save(out_dir / "input_preprocessed.png")
+    del pipe, cond_ss, coords
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # 2. Co-latent shape flow + VAE decode
+    print(f"[2/4] Generating co-latent ({len(coords_cpu):,} voxels) & decoding...", flush=True)
+    trainer, cfg, dataset = infer_partflow.build(
+        str(args.partflow_run.expanduser().resolve()),
+        args.partflow_step,
+        weights="ema",
+        vae_decoder_weights="ema",
+        vae_run=str(args.vae_run.expanduser().resolve()),
+    )
+    denoiser = trainer.models["denoiser"]
+    sampler = samplers.FlowEulerGuidanceIntervalSampler(trainer.sigma_min)
+    autocast = (
+        torch.autocast(device_type="cuda", dtype=trainer.mix_precision_dtype)
+        if trainer.mix_precision_mode == "amp"
+        else torch.autocast("cuda", enabled=False)
+    )
+    with torch.inference_mode():
+        with autocast:
+            cond = trainer.get_inference_cond(
+                cond=example_parts.cond_from_image(processed.convert("RGB"), cfg.dataset.args.image_size)
+            )
+            torch.manual_seed(args.seed)
+            coords_gpu = coords_cpu.int().cuda()
+            noise = SparseTensor(
+                feats=torch.randn(coords_gpu.shape[0], denoiser.in_channels, device="cuda"),
+                coords=coords_gpu,
+            )
+            latent = sampler.sample(
+                denoiser,
+                noise=noise,
+                **cond,
+                steps=args.steps,
+                guidance_strength=args.cfg,
+                guidance_rescale=0.5,
+                guidance_interval=(0.6, 1.0),
+                rescale_t=3.0,
+                verbose=True,
+            ).samples
+        meshes, part_embedding = infer_partflow.decode_keep_coords(dataset, latent)
+        mesh = meshes[0]
+        selected = part_embedding.coords[:, 0] == 0
+        embedding = F.normalize(part_embedding.feats[selected].float(), dim=-1).cpu().numpy()
+        raw_vertices = mesh.vertices.detach().cpu().numpy().astype(np.float32)
+        raw_faces = mesh.faces.detach().cpu().numpy().astype(np.int64)
+    del trainer, dataset, denoiser, cond, noise, latent, meshes, part_embedding
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # 3. Remesh at 512^3
+    print("[3/4] Remeshing geometry...", flush=True)
+    v_prep, f_prep = prepare_decoded_mesh_like_example(raw_vertices, raw_faces)
+    remesh_v, remesh_f = remesh_like_example(v_prep, f_prep, resolution=512, band=1.0, project=0.0, decimation_target=1_000_000)
+    export_obj_atomic(out_dir / "mesh.obj", remesh_v, remesh_f)
+    torch.cuda.empty_cache()
+
+    # 4. Build voxel Ward hierarchy once, cut at every requested K
+    print(f"[4/4] Building voxel Ward hierarchy & extracting K={ks}...", flush=True)
+    tree = readout.build_tree(remesh_v, remesh_f, raw_vertices, embedding, ward_threads=args.ward_threads)
+    del embedding
+    produced = {}
+    for k in ks:
+        labels = readout.cut(tree, k)
+        np.save(out_dir / f"face_labels_k{k:02d}.npy", labels)
+        export_part_meshes(remesh_v, remesh_f, labels, out_dir / f"k{k:02d}", explosion=args.explosion)
+        produced[str(k)] = int(len(np.unique(labels)))
+        print(f"  K={k}: exported {produced[str(k)]} parts -> {out_dir / f'k{k:02d}'}", flush=True)
+
+    info = {
+        "image": str(args.image),
+        "n_sparse_voxels": int(len(coords_cpu)),
+        "n_raw_vertices": int(len(raw_vertices)),
+        "n_remesh_faces": int(len(remesh_f)),
+        "produced_parts": produced,
+    }
+    (out_dir / "info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    print(f"Done! Outputs saved in {out_dir}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

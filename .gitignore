@@ -1,0 +1,33 @@
+# Python / build artifacts
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local compiled helper binaries & build locks
+agglo_cluster_custom/_ward_*.so
+agglo_cluster_custom/.build.lock
+inference/_fast_obj_io_*.so
+
+# External repos cloned by setup.sh
+/Utonia/
+
+# Checkpoints, datasets, and run outputs
+/checkpoints/
+/datasets/
+/outputs/
+/results/
+/reprod/datasets/
+/reprod/results/
+/reprod/results_gen/
+
+# Logs / temporary files
+*.log
+*.tmp
+.DS_Store
+.vscode/

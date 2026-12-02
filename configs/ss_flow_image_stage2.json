@@ -1,0 +1,95 @@
+{
+  "models": {
+    "denoiser": {
+      "name": "SparseStructureFlowModel",
+      "args": {
+        "resolution": 16,
+        "in_channels": 8,
+        "out_channels": 8,
+        "model_channels": 1536,
+        "cond_channels": 1024,
+        "num_blocks": 30,
+        "num_heads": 12,
+        "mlp_ratio": 5.3334,
+        "pe_mode": "rope",
+        "share_mod": true,
+        "initialization": "scaled",
+        "qk_rms_norm": true,
+        "qk_rms_norm_cross": true
+      }
+    }
+  },
+  "dataset": {
+    "name": "ImageConditionedSparseStructureLatent",
+    "args": {
+      "min_aesthetic_score": 4.5,
+      "image_size": 512,
+      "only_instances": null,
+      "pretrained_ss_dec": "microsoft/TRELLIS.2-4B/ckpts/ss_dec_conv3d_16l8_fp16"
+    }
+  },
+  "trainer": {
+    "name": "ImageConditionedFlowMatchingCFGTrainer",
+    "args": {
+      "max_steps": 50000,
+      "batch_size_per_gpu": 8,
+      "batch_split": 8,
+      "optimizer": {
+        "name": "AdamW",
+        "args": {
+          "lr": 5e-05,
+          "weight_decay": 0.01,
+          "betas": [
+            0.9,
+            0.95
+          ],
+          "eps": 1e-08
+        }
+      },
+      "ema_rate": [
+        0.9999
+      ],
+      "mix_precision_mode": "amp",
+      "mix_precision_dtype": "bfloat16",
+      "grad_clip": {
+        "name": "AdaptiveGradClipper",
+        "args": {
+          "max_norm": 1.0,
+          "clip_percentile": 95
+        }
+      },
+      "use_wandb": false,
+      "i_log": 50,
+      "i_sample": 999999,
+      "i_save": 10000,
+      "p_uncond": 0.1,
+      "t_schedule": {
+        "name": "logitNormal",
+        "args": {
+          "mean": 1.0,
+          "std": 1.0
+        }
+      },
+      "sigma_min": 1e-05,
+      "image_cond_model": {
+        "name": "DinoV3FeatureExtractor",
+        "args": {
+          "model_name": "camenduru/dinov3-vitl16-pretrain-lvd1689m",
+          "image_size": 512
+        }
+      },
+      "finetune_ckpt": {
+        "denoiser": "checkpoints/ss_flow_image_stage1/ckpts/denoiser_ema0.9999_step0150000.pt"
+      },
+      "root_sampling": {
+        "temperature": 0.5,
+        "max_samples_per_asset": 40,
+        "boost": {
+          "hy3d_full": {
+            "configs/sampling/hy3d_indoor_selection_sha256.txt": 3.0
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,4 @@
+_ward_*.so
+*.tmp
+.build.lock
+__pycache__/

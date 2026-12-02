@@ -1,0 +1,225 @@
+# TENON: Structured Co-Latents for Compositional 3D Generation
+
+<p align="center">
+  <a href="https://weihanluo.ca/tenon/">
+    <img src="assets/demo.webp" alt="TENON Demo — The Assembly Book" width="100%"/>
+  </a>
+</p>
+
+[Weihan Luo](https://weihanluo.ca/), [Xiaoqian Liang](https://yubel426.github.io/), [Sibo Wu](https://sibowu.com/), [Huachen Gao](https://gaohchen.github.io/), [Anpei Chen](https://apchenstu.github.io/)  
+*Inception3D Lab, Westlake University*
+
+[![Project Page](https://img.shields.io/badge/Project-Page-blue)](https://weihanluo.ca/tenon/)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.00147-b31b1b.svg)](https://arxiv.org/abs/2612.00147)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Checkpoints-weihan1%2Ftenon__checkpoints-yellow)](https://huggingface.co/weihan1/tenon_checkpoints)
+
+Official PyTorch implementation of **TENON** (*Structured Co-Latents for Compositional 3D Generation*).
+
+Given a **single image**, a **3D mesh**, or a **partial point cloud**, TENON predicts a complete 3D shape decomposed into semantic/functional parts at **any requested granularity $K$** in a single forward pass—cutting a cached connectivity-constrained Ward hierarchy in seconds without re-running generation.
+
+---
+
+## ⚙️ Installation
+
+### Requirements
+- **OS:** Linux (x86_64) with `gcc` / `g++` (OpenMP) and `git`
+- **GPU:** NVIDIA GPU with CUDA 12.4 toolkit (`nvcc` in `PATH`) and $\ge 24\text{ GB}$ VRAM for inference (e.g., RTX 4090 / A100 / H100)
+
+### Fresh Environment Setup
+
+```bash
+git clone https://github.com/weihan1/tenon.git
+cd tenon
+
+# 1. Create a Python 3.10 environment with PyTorch 2.6 + CUDA 12.4
+conda create -n tenon python=3.10 -y
+conda activate tenon
+pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
+
+# 2. Install Python deps, CUDA extensions (flash-attn, nvdiffrast, nvdiffrec,
+#    CuMesh, FlexGEMM, o-voxel), and compile local C/C++ helpers
+bash setup.sh --all
+```
+
+#### Optional Add-ons
+- **Point-cloud conditioning** (`inference/generate_from_pointcloud.py`):
+  ```bash
+  bash setup.sh --utonia
+  ```
+  Checks out `Pointcept/Utonia` at commit `da776a0bd3a48c6df83ac2ae0e27b26141cc7e31` under `./Utonia` and installs `addict` and `spconv-cu124` (`torch-scatter` is not needed; a PyTorch 2.6 shim is built in).
+- **SimReady-Warehouse OpenUSD benchmark prep** (only for paper reproduction):
+  ```bash
+  bash setup.sh --simready
+  ```
+
+---
+
+## 💾 Checkpoints
+
+Download the released TENON checkpoints from [`weihan1/tenon_checkpoints`](https://huggingface.co/weihan1/tenon_checkpoints):
+
+```bash
+# Download all TENON checkpoints (mesh segmentation + image & point-cloud generation)
+huggingface-cli download weihan1/tenon_checkpoints --local-dir checkpoints
+
+# Or download only mesh segmentation + single-image generation
+huggingface-cli download weihan1/tenon_checkpoints \
+    --include "vae_512/*" "ss_flow_image_stage2/*" "shape_flow_image/*" \
+    --local-dir checkpoints
+```
+
+Public pretrained backbones (`microsoft/TRELLIS.2-4B` and `camenduru/dinov3-vitl16-pretrain-lvd1689m`) are fetched automatically from Hugging Face on first use. For point-cloud models, `bash setup.sh --utonia` automatically downloads `utonia.pth` from [`Pointcept/utonia`](https://huggingface.co/Pointcept/utonia) into `checkpoints/pretrained/utonia.pth`.
+
+```text
+checkpoints/
+├── vae_512/                                  # Required for mesh segmentation & all generation
+│   ├── config.json                           # (matches configs/vae_512.json)
+│   └── ckpts/
+│       ├── encoder_ema0.9999_step0100000.pt
+│       └── decoder_ema0.9999_step0100000.pt
+├── ss_flow_image_stage2/                     # Required for single-image generation
+│   ├── config.json                           # (matches configs/ss_flow_image_stage2.json)
+│   └── ckpts/
+│       └── denoiser_ema0.9999_step0050000.pt
+├── shape_flow_image/                         # Required for single-image generation
+│   ├── config.json                           # (matches configs/shape_flow_image.json)
+│   └── ckpts/
+│       └── denoiser_ema0.9999_step0250000.pt
+├── ss_flow_pointcloud/                       # Optional: partial point-cloud generation
+│   ├── config.json
+│   └── ckpts/
+│       ├── denoiser_ema0.9999_step0040000.pt
+│       └── condition_encoder_ema0.9999_step0040000.pt
+├── shape_flow_pointcloud/                    # Optional: partial point-cloud generation
+│   ├── config.json
+│   └── ckpts/
+│       ├── denoiser_ema0.9999_step0040000.pt
+│       └── condition_encoder_ema0.9999_step0040000.pt
+└── pretrained/                               # Optional: Utonia weights (PC models) & TRELLIS.2 init weights (training)
+    └── utonia.pth
+```
+
+---
+
+## 🚀 Quick Start: Predicting 3D Parts
+
+### 🖼️ 1. From a Single Image $\to$ Compositional 3D Parts
+Generates the 3D geometry and part co-latents once, builds a single voxel Ward hierarchy, and exports `assembled.glb`, `exploded.glb`, and individual `parts/part_###.ply` meshes for every requested $K$:
+
+```bash
+python inference/generate_from_image.py \
+    --image path/to/object.png \
+    --out outputs/demo_image \
+    --ks 4,8,12
+```
+*(Accepts RGB or RGBA images; opaque RGB inputs are automatically background-removed via BiRefNet.)*
+
+### 🧩 2. From an Existing 3D Mesh (`.glb` / `.obj` / `.ply`) $\to$ Segmented Parts
+Segments the mesh's original faces using the co-latent Shape VAE while preserving its original materials and UVs:
+
+```bash
+python inference/segment_mesh.py \
+    --mesh path/to/asset.glb \
+    --out outputs/demo_segment \
+    --resolutions 512 \
+    --ks 2,4,6,8 \
+    --export-ks 512:8
+```
+*(Outputs `res512/face_labels_kXX.npy` plus textured `res512/textured_parts_k08/{assembled,exploded}.glb`.)*
+
+### ☁️ 3. From a Partial Point Cloud (`.ply` / `.npy` / `.npz`) $\to$ Compositional 3D Parts
+Completes the shape and extracts parts from a partial 3D scan in the canonical `[-0.5, 0.5]` object frame (requires `bash setup.sh --utonia` and the point-cloud checkpoints):
+
+```bash
+python inference/generate_from_pointcloud.py \
+    --point-cloud path/to/partial_scan.ply \
+    --out outputs/demo_pointcloud \
+    --ks 2,4,6
+```
+
+### 🎨 Optional: PBR Texturing with Pretrained TRELLIS.2
+Any generated mesh (`outputs/demo_image/mesh.obj`) can be textured directly using the stock TRELLIS.2 texturing pipeline without fine-tuning:
+
+```bash
+python texture_mesh.py \
+    --mesh outputs/demo_image/mesh.obj \
+    --image path/to/object.png \
+    --out outputs/demo_image/textured.glb
+```
+
+---
+
+## 📁 Repository Structure
+
+```text
+tenon/
+├── inference/                       # Prediction entrypoints (image, mesh, point cloud) & readout/remesh
+│   ├── generate_from_image.py       # Single image -> 3D parts
+│   ├── segment_mesh.py              # Existing 3D mesh -> segmented parts (materials preserved)
+│   ├── generate_from_pointcloud.py  # Partial point cloud -> 3D parts
+│   ├── readout.py                   # Voxel Ward hierarchy, fragment removal, VAE feature readout
+│   └── remesh.py                    # Narrow-band dual-contouring remeshing & fast OBJ I/O
+├── texture_mesh.py                  # Optional stock TRELLIS.2 PBR texturing
+├── train.py                         # Multi-GPU / multi-node training entrypoint
+├── configs/                         # Model & training configs (VAE, image flows, point-cloud flows, ablations)
+├── trellis2/                        # Core Python package (models, datasets, trainers, pipelines)
+├── o-voxel/                         # Flexible dual-grid / O-Voxel C++ & CUDA extension
+├── agglo_cluster_custom/            # Fast OpenMP C++ connectivity-constrained Ward clustering
+├── data_toolkit/                    # Minimal preprocessing scripts for training datasets
+├── reprod/                          # Paper benchmark reproduction (Tables 1–3 & Fig. 7) — see reprod/README.md
+└── setup.sh                         # Fresh environment installer
+```
+
+---
+
+## 📊 Reproducing Paper Numbers
+
+All benchmark preparation scripts, canonical splits/camera views, and one-command runners for **Table 1** (part segmentation), **Table 2** (single-image generation on 406 assets), **Table 3** (VAE ablations), and **Figure 7** (cumulative runtime vs. $K$) are isolated under [`reprod/`](reprod/).
+
+See **[`reprod/README.md`](reprod/README.md)** for full reproduction instructions and expected numbers.
+
+---
+
+## 🏋️ Training from Scratch
+
+See [`data_toolkit/README.md`](data_toolkit/README.md) for converting part-annotated meshes into $512^3$ dual grids, per-voxel part labels, encoded co-latents, sparse-structure latents, RGB renders, and partial point clouds.
+
+`train.py` accepts `--data_dir` as a JSON dictionary mapping each dataset name to its directories:
+- **VAE (Stage 1):** `{"ds": {"base": "...", "mesh_dump": "...", "dual_grid": "...", "part_labels": "..."}}`
+- **Image SS Flow (Stages 2–3):** `{"ds": {"base": "...", "ss_latent": "...", "render_cond": "..."}}`
+- **Image Shape Flow (Stage 4):** `{"ds": {"base": "...", "shape_latent": "...", "render_cond": "..."}}`
+- **Point-Cloud SS Flow (Stage 5):** `{"ds": {"base": "...", "ss_latent": "...", "partial_pcd": "..."}}`
+- **Point-Cloud Shape Flow (Stage 6):** `{"ds": {"base": "...", "shape_latent": "...", "partial_pcd": "..."}}`
+
+```bash
+# Stage 1: Co-latent Shape VAE (512^3, 100K steps)
+python train.py --config configs/vae_512.json --data_dir "$VAE_DATA_DIR" --output_dir outputs/vae_512 --num_gpus 8
+
+# Stage 2 & 3: Image -> Sparse-Structure Flow (150K + 50K fine-tuning)
+python train.py --config configs/ss_flow_image_stage1.json --data_dir "$IMG_SS_DATA_DIR" --output_dir outputs/ss_flow_image_stage1 --num_gpus 8
+python train.py --config configs/ss_flow_image_stage2.json --data_dir "$IMG_SS_DATA_DIR" --output_dir outputs/ss_flow_image_stage2 --num_gpus 8
+
+# Stage 4: Image -> Co-Latent Shape Flow (250K steps)
+python train.py --config configs/shape_flow_image.json --data_dir "$IMG_SHAPE_DATA_DIR" --output_dir outputs/shape_flow_image --num_gpus 8
+
+# Stage 5 & 6 (optional): Partial Point Cloud -> SS & Shape Flows (40K steps each; requires --utonia)
+python train.py --config configs/ss_flow_pointcloud.json --data_dir "$PC_SS_DATA_DIR" --output_dir outputs/ss_flow_pointcloud --num_gpus 8
+python train.py --config configs/shape_flow_pointcloud.json --data_dir "$PC_SHAPE_DATA_DIR" --output_dir outputs/shape_flow_pointcloud --num_gpus 8
+```
+
+---
+
+## 🙏 Acknowledgements
+
+This codebase builds on [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) (Microsoft) and uses [Utonia](https://github.com/Pointcept/Utonia) for point-cloud conditioning.
+
+## 📖 Citation
+
+```bibtex
+@article{luo2026tenon,
+  title   = {TENON: Structured Co-Latents for Compositional 3D Generation},
+  author  = {Luo, Weihan and Liang, Xiaoqian and Wu, Sibo and Gao, Huachen and Chen, Anpei},
+  journal = {arXiv preprint arXiv:2612.00147},
+  year    = {2026}
+}
+```

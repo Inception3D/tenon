@@ -1,0 +1,157 @@
+{
+  "created_by": "reprod/timing_sweep/select_images.py",
+  "ids_file": "reprod/splits/generation_406_ids.txt",
+  "render_directory": "renders_cond_singleview_rgb",
+  "n_images": 20,
+  "seed": 0,
+  "rule": "numpy.random.default_rng(seed).permutation(len(ids)) over the ids file (file order): first draw = warm-up, next n_images = measured (draw order)",
+  "warmup": {
+    "id": "PhysX-Mobility/101613",
+    "dataset": "PhysX-Mobility",
+    "uid": "101613",
+    "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/101613.png",
+    "gt_num_parts": 3
+  },
+  "images": [
+    {
+      "id": "PhysX-Mobility/103547",
+      "dataset": "PhysX-Mobility",
+      "uid": "103547",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/103547.png",
+      "gt_num_parts": 5
+    },
+    {
+      "id": "PhysX-Mobility/24644",
+      "dataset": "PhysX-Mobility",
+      "uid": "24644",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/24644.png",
+      "gt_num_parts": 9
+    },
+    {
+      "id": "PhysX-Mobility/12115",
+      "dataset": "PhysX-Mobility",
+      "uid": "12115",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/12115.png",
+      "gt_num_parts": 2
+    },
+    {
+      "id": "PhysX-Mobility/100033",
+      "dataset": "PhysX-Mobility",
+      "uid": "100033",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/100033.png",
+      "gt_num_parts": 2
+    },
+    {
+      "id": "PhysicalAI-SimReady-Warehouse-01/sm_palletcomposition_a107_01_physics",
+      "dataset": "PhysicalAI-SimReady-Warehouse-01",
+      "uid": "sm_palletcomposition_a107_01_physics",
+      "image_path": "reprod/datasets/PhysicalAI-SimReady-Warehouse-01/renders_cond_singleview_rgb/images/sm_palletcomposition_a107_01_physics.png",
+      "gt_num_parts": 7
+    },
+    {
+      "id": "PhysX-Mobility/48010",
+      "dataset": "PhysX-Mobility",
+      "uid": "48010",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/48010.png",
+      "gt_num_parts": 5
+    },
+    {
+      "id": "PhysX-Mobility/101611",
+      "dataset": "PhysX-Mobility",
+      "uid": "101611",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/101611.png",
+      "gt_num_parts": 6
+    },
+    {
+      "id": "PhysX-Mobility/46120",
+      "dataset": "PhysX-Mobility",
+      "uid": "46120",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/46120.png",
+      "gt_num_parts": 7
+    },
+    {
+      "id": "PhysX-Mobility/100472",
+      "dataset": "PhysX-Mobility",
+      "uid": "100472",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/100472.png",
+      "gt_num_parts": 2
+    },
+    {
+      "id": "PhysX-Mobility/100484",
+      "dataset": "PhysX-Mobility",
+      "uid": "100484",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/100484.png",
+      "gt_num_parts": 2
+    },
+    {
+      "id": "PhysX-Mobility/103369",
+      "dataset": "PhysX-Mobility",
+      "uid": "103369",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/103369.png",
+      "gt_num_parts": 14
+    },
+    {
+      "id": "PhysX-Mobility/46014",
+      "dataset": "PhysX-Mobility",
+      "uid": "46014",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/46014.png",
+      "gt_num_parts": 5
+    },
+    {
+      "id": "PhysX-Mobility/45332",
+      "dataset": "PhysX-Mobility",
+      "uid": "45332",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/45332.png",
+      "gt_num_parts": 7
+    },
+    {
+      "id": "PhysX-Mobility/48700",
+      "dataset": "PhysX-Mobility",
+      "uid": "48700",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/48700.png",
+      "gt_num_parts": 5
+    },
+    {
+      "id": "PhysX-Mobility/22508",
+      "dataset": "PhysX-Mobility",
+      "uid": "22508",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/22508.png",
+      "gt_num_parts": 15
+    },
+    {
+      "id": "PhysX-Mobility/45638",
+      "dataset": "PhysX-Mobility",
+      "uid": "45638",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/45638.png",
+      "gt_num_parts": 4
+    },
+    {
+      "id": "PhysX-Mobility/45219",
+      "dataset": "PhysX-Mobility",
+      "uid": "45219",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/45219.png",
+      "gt_num_parts": 7
+    },
+    {
+      "id": "PhysX-Mobility/47438",
+      "dataset": "PhysX-Mobility",
+      "uid": "47438",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/47438.png",
+      "gt_num_parts": 5
+    },
+    {
+      "id": "PhysX-Mobility/48253",
+      "dataset": "PhysX-Mobility",
+      "uid": "48253",
+      "image_path": "reprod/datasets/PhysX-Mobility/renders_cond_singleview_rgb/images/48253.png",
+      "gt_num_parts": 5
+    },
+    {
+      "id": "PhysicalAI-SimReady-Warehouse-01/Pallets_A3_physics",
+      "dataset": "PhysicalAI-SimReady-Warehouse-01",
+      "uid": "Pallets_A3_physics",
+      "image_path": "reprod/datasets/PhysicalAI-SimReady-Warehouse-01/renders_cond_singleview_rgb/images/Pallets_A3_physics.png",
+      "gt_num_parts": 5
+    }
+  ]
+}
