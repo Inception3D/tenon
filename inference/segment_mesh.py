@@ -88,23 +88,29 @@ def welded_faces(V: np.ndarray, F: np.ndarray) -> np.ndarray:
     return inv.reshape(-1)[F]
 
 
-def export_textured(geoms, F_counts, labels: np.ndarray, out_dir: Path, explosion: float = 0.25) -> None:
-    """Export assembled.glb and exploded.glb preserving original materials (parts ranked by surface area)."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    area = np.concatenate([g.area_faces for g in geoms])
-    order = np.argsort(-np.bincount(labels, weights=area))
+def _rank_labels_by_area(labels: np.ndarray, face_areas: np.ndarray) -> np.ndarray:
+    """Relabel parts contiguously 0..K-1 in descending surface-area order (idempotent)."""
+    _, inv = np.unique(labels, return_inverse=True)
+    k = int(inv.max()) + 1 if len(inv) else 0
+    order = np.argsort(-np.bincount(inv, weights=face_areas, minlength=k), kind="stable")
     rank = np.empty_like(order)
-    rank[order] = np.arange(len(order))
-    labels = rank[labels]
+    rank[order] = np.arange(k)
+    return rank[inv].astype(np.int32)
+
+
+def export_textured(geoms, F_counts, labels: np.ndarray, out_dir: Path, explosion: float = 0.25) -> None:
+    """Export assembled.glb and exploded.glb preserving original materials and label IDs."""
+    out_dir.mkdir(parents=True, exist_ok=True)
     allV = np.concatenate([g.vertices for g in geoms])
     center = 0.5 * (allV.min(0) + allV.max(0))
     extent = float(np.ptp(allV, 0).max())
     bounds = np.cumsum([0] + F_counts)
     assembled, exploded = trimesh.Scene(), trimesh.Scene()
-    for p in range(labels.max() + 1):
+    for p in np.unique(labels):
+        pid = int(p)
         pieces = []
         for gi, g in enumerate(geoms):
-            sel = np.flatnonzero(labels[bounds[gi] : bounds[gi + 1]] == p)
+            sel = np.flatnonzero(labels[bounds[gi] : bounds[gi + 1]] == pid)
             if len(sel):
                 pieces.append(g.submesh([sel], append=True))
         if not pieces:
@@ -115,7 +121,7 @@ def export_textured(geoms, F_counts, labels: np.ndarray, out_dir: Path, explosio
         T = np.eye(4)
         T[:3, 3] = (d / n if n > 1e-8 * extent else np.array([0, 1, 0])) * explosion * extent
         for j, m in enumerate(pieces):
-            name = f"part_{p:03d}_{j:02d}"
+            name = f"part_{pid:03d}_{j:02d}"
             assembled.add_geometry(m, node_name=name, geom_name=name)
             exploded.add_geometry(m, node_name=name, geom_name=name, transform=T)
     for scene, name in ((assembled, "assembled.glb"), (exploded, "exploded.glb")):
@@ -205,7 +211,7 @@ def _cache_matches(
     return same_mesh and same_run
 
 
-def _cut_from_cached_tree(out: Path, n_faces: int, missing_ks: list[int]) -> bool:
+def _cut_from_cached_tree(out: Path, n_faces: int, missing_ks: list[int], face_areas: np.ndarray) -> bool:
     """Cut missing K values from cached ward_children.npy if present and valid."""
     tree_path = out / "ward_children.npy"
     if not tree_path.is_file():
@@ -216,7 +222,7 @@ def _cut_from_cached_tree(out: Path, n_faces: int, missing_ks: list[int]) -> boo
     from agglo_cluster_custom import hc_cut
 
     for k in missing_ks:
-        lab = hc_cut(k, children, n_faces).astype(np.int32)
+        lab = _rank_labels_by_area(hc_cut(k, children, n_faces), face_areas)
         np.save(out / f"face_labels_k{k:02d}.npy", lab)
     return True
 
@@ -273,6 +279,7 @@ def main() -> int:
 
     geoms, V, F, center, scale = load_scene(args.mesh)
     face_counts = [int(len(g.faces)) for g in geoms]
+    face_areas = np.concatenate([g.area_faces for g in geoms])
     mesh_fingerprint = _mesh_fingerprint(args.mesh, V, F, center, scale, face_counts)
     V_vae = to_vae_frame(V, args.input_frame)
     F = np.ascontiguousarray(F, dtype=np.int64)
@@ -296,7 +303,7 @@ def main() -> int:
             if not missing_ks:
                 print(f"[res{res}] done already (all requested K present)", flush=True)
                 continue
-            if _cut_from_cached_tree(out, len(F), missing_ks):
+            if _cut_from_cached_tree(out, len(F), missing_ks, face_areas):
                 print(f"[res{res}] cut missing K from cached Ward tree: {missing_ks}", flush=True)
                 continue
             print(f"[res{res}] missing K {missing_ks} (no cached ward_children.npy); recomputing...", flush=True)
@@ -323,7 +330,7 @@ def main() -> int:
 
         graph, pieces = readout.spatial_adjacency(welded_faces(V_vae, F), centroids_vae)
         children, distances = ward_tree(feature, graph, return_distance=True)
-        cuts = {k: hc_cut(k, children, len(F)).astype(np.int32) for k in needed_ks}
+        cuts = {k: _rank_labels_by_area(hc_cut(k, children, len(F)), face_areas) for k in needed_ks}
         export_obj_atomic(out / "mesh.obj", V, F)
         tree_dtype = np.int32 if 2 * len(F) < 2**31 else np.int64
         np.save(out / "ward_children.npy", children.astype(tree_dtype))
@@ -375,7 +382,7 @@ def main() -> int:
             )
         label_path = out / f"face_labels_k{k:02d}.npy"
         if not label_path.is_file():
-            _cut_from_cached_tree(out, len(F), [k])
+            _cut_from_cached_tree(out, len(F), [k], face_areas)
         if not label_path.is_file():
             raise FileNotFoundError(
                 f"Missing {label_path}. Include {res} in --resolutions to compute labels for res{res}."

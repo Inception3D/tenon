@@ -175,7 +175,7 @@ def main() -> int:
         predict_active_voxels,
         predict_part_latent,
     )
-    from inference.generate_from_image import export_part_meshes
+    from inference.generate_from_image import export_part_meshes, rank_labels_by_count
     from inference.infer_partflow import decode_keep_coords
     from inference.remesh import (
         export_obj_atomic,
@@ -258,11 +258,13 @@ def main() -> int:
     del embedding
     produced = {}
     for k in ks:
-        labels = readout.cut(
-            tree,
-            k,
-            clean=not args.no_clean,
-            min_fragment_faces=args.min_fragment_faces,
+        labels = rank_labels_by_count(
+            readout.cut(
+                tree,
+                k,
+                clean=not args.no_clean,
+                min_fragment_faces=args.min_fragment_faces,
+            )
         )
         np.save(out_dir / f"face_labels_k{k:02d}.npy", labels)
         export_part_meshes(remesh_v, remesh_f, labels, out_dir / f"k{k:02d}", explosion=args.explosion)

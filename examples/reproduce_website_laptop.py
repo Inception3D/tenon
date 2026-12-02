@@ -345,14 +345,11 @@ def _export_curated_81(v_zup, faces, labels, out_dir: Path, explosion: float = 0
     parts_dir = out_dir / "parts"
     parts_dir.mkdir(parents=True, exist_ok=True)
 
-    uniq, inv = np.unique(labels, return_inverse=True)
+    uniq = np.unique(labels)
     k = len(uniq)
-    counts = np.bincount(inv, minlength=k)
-    order = np.argsort(-counts)
-    housing = set(order[:2].tolist())
-    rank = np.empty_like(order)
-    rank[order] = np.arange(k)
-    palette = (_part_id_to_rgb(torch.arange(k)).detach().cpu().numpy().clip(0, 1) * 255).astype(np.uint8)
+    counts = {int(p): int((labels == p).sum()) for p in uniq}
+    housing = set(sorted(counts, key=lambda p: -counts[p])[:2])
+    palette = (_part_id_to_rgb(torch.arange(max(int(uniq.max()) + 1, k) if k else 1)).detach().cpu().numpy().clip(0, 1) * 255).astype(np.uint8)
 
     v_yup_all = v_zup[:, [0, 2, 1]] * np.array([1.0, 1.0, -1.0], dtype=np.float32)
     center = 0.5 * (v_yup_all.min(axis=0) + v_yup_all.max(axis=0))
@@ -360,21 +357,22 @@ def _export_curated_81(v_zup, faces, labels, out_dir: Path, explosion: float = 0
     assembled = trimesh.Scene()
     exploded = trimesh.Scene()
 
-    for p in range(k):
-        sel_faces = faces[inv == p]
+    for p in uniq:
+        pid = int(p)
+        sel_faces = faces[labels == pid]
         used, f_inv = np.unique(sel_faces.reshape(-1), return_inverse=True)
         local_f = f_inv.reshape(-1, 3)
         local_v = v_zup[used].copy()
-        if apply_fairing and p not in housing:
+        if apply_fairing and pid not in housing:
             local_v = _fair_part(local_v, local_f)
         v_yup = local_v[:, [0, 2, 1]] * np.array([1.0, 1.0, -1.0], dtype=np.float32)
         part_mesh = trimesh.Trimesh(vertices=v_yup, faces=local_f, process=False)
-        color = palette[rank[p]].tolist() + [255]
+        color = palette[pid].tolist() + [255]
         part_mesh.visual.material = trimesh.visual.material.PBRMaterial(
             baseColorFactor=color, doubleSided=True, metallicFactor=0.0, roughnessFactor=0.55
         )
-        part_mesh.export(parts_dir / f"part_{rank[p]:03d}.ply")
-        name = f"part_{rank[p]:03d}"
+        part_mesh.export(parts_dir / f"part_{pid:03d}.ply")
+        name = f"part_{pid:03d}"
         assembled.add_geometry(part_mesh, node_name=name, geom_name=name)
         direction = v_yup.mean(axis=0) - center
         norm = float(np.linalg.norm(direction))
@@ -432,7 +430,7 @@ def main() -> int:
     from trellis2.modules.sparse import SparseTensor
     from trellis2.pipelines import Trellis2ImageTo3DPipeline, samplers
     from inference import example_parts, infer_partflow, readout
-    from inference.generate_from_image import export_part_meshes
+    from inference.generate_from_image import export_part_meshes, rank_labels_by_count
     from inference.remesh import (
         export_obj_atomic,
         exported_y_up_to_internal_z_up,
@@ -554,17 +552,18 @@ def main() -> int:
     n_curated = int(curated_keys.max()) + 1
     print(f"  [keys] mixed_depth={n_paper} -> spatial_regrouped={n_spatial} -> final={n_curated}", flush=True)
 
-    # 6. Export K=2, 3, 8 (unedited global cuts) and website curated fine cut (K=81)
+    # 6. Export K=2, 3, 8 (unedited global cuts) and website curated fine cut
     print("[6/6] Exporting assembled/exploded GLBs and per-part PLYs...", flush=True)
     produced = {}
     for name, k_num in (("k02", 2), ("k03", 3), ("k08", 8)):
-        lab = clean_labels[name]
+        lab = rank_labels_by_count(clean_labels[name])
         np.save(out_dir / f"face_labels_{name}.npy", lab)
         export_part_meshes(v_yup, f_clean, lab, out_dir / name, explosion=args.explosion)
         produced[str(k_num)] = int(len(np.unique(lab)))
         print(f"  {name}: exported {produced[str(k_num)]} parts -> {out_dir / name}", flush=True)
 
-    np.save(out_dir / f"face_labels_paper_k{n_paper:03d}.npy", clean_labels["paper_keys"])
+    curated_keys = rank_labels_by_count(curated_keys)
+    np.save(out_dir / f"face_labels_paper_k{n_paper:03d}.npy", rank_labels_by_count(clean_labels["paper_keys"]))
     np.save(out_dir / f"face_labels_k{n_curated:02d}.npy", curated_keys)
     curated_dir = out_dir / f"k{n_curated:02d}"
     _export_curated_81(

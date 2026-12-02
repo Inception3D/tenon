@@ -35,6 +35,18 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
+def rank_labels_by_count(labels):
+    """Relabel parts contiguously 0..K-1 in descending face-count order (idempotent)."""
+    import numpy as np
+
+    _, inv = np.unique(labels, return_inverse=True)
+    k = int(inv.max()) + 1 if len(inv) else 0
+    order = np.argsort(-np.bincount(inv, minlength=k), kind="stable")
+    rank = np.empty_like(order)
+    rank[order] = np.arange(k)
+    return rank[inv].astype(np.int32)
+
+
 def export_part_meshes(
     vertices,
     faces,
@@ -48,13 +60,9 @@ def export_part_meshes(
     from trellis2.trainers.vae.shape_vae_part import _part_id_to_rgb
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    uniq, inv = np.unique(labels, return_inverse=True)
+    uniq = np.unique(labels)
     k = len(uniq)
-    counts = np.bincount(inv, minlength=k)
-    order = np.argsort(-counts)
-    rank = np.empty_like(order)
-    rank[order] = np.arange(k)
-    palette = (_part_id_to_rgb(torch.arange(k)).detach().cpu().numpy().clip(0, 1) * 255).astype(np.uint8)
+    palette = (_part_id_to_rgb(torch.arange(max(int(uniq.max()) + 1, k) if k else 1)).detach().cpu().numpy().clip(0, 1) * 255).astype(np.uint8)
 
     center = 0.5 * (vertices.min(axis=0) + vertices.max(axis=0))
     extent = float(np.ptp(vertices, axis=0).max()) or 1.0
@@ -63,18 +71,19 @@ def export_part_meshes(
     parts_dir = out_dir / "parts"
     parts_dir.mkdir(parents=True, exist_ok=True)
 
-    for p in range(k):
-        sel_faces = faces[inv == p]
+    for p in uniq:
+        pid = int(p)
+        sel_faces = faces[labels == pid]
         used, f_inv = np.unique(sel_faces.reshape(-1), return_inverse=True)
         v_sub = vertices[used]
         f_sub = f_inv.reshape(-1, 3)
         part_mesh = trimesh.Trimesh(vertices=v_sub, faces=f_sub, process=False)
-        color = palette[rank[p]].tolist() + [255]
+        color = palette[pid].tolist() + [255]
         part_mesh.visual.material = trimesh.visual.material.PBRMaterial(
             baseColorFactor=color, doubleSided=True, metallicFactor=0.0, roughnessFactor=0.55
         )
-        part_mesh.export(parts_dir / f"part_{rank[p]:03d}.ply")
-        name = f"part_{rank[p]:03d}"
+        part_mesh.export(parts_dir / f"part_{pid:03d}.ply")
+        name = f"part_{pid:03d}"
         assembled.add_geometry(part_mesh, node_name=name, geom_name=name)
         direction = v_sub.mean(axis=0) - center
         norm = float(np.linalg.norm(direction))
@@ -223,11 +232,13 @@ def main() -> int:
     del embedding
     produced = {}
     for k in ks:
-        labels = readout.cut(
-            tree,
-            k,
-            clean=not args.no_clean,
-            min_fragment_faces=args.min_fragment_faces,
+        labels = rank_labels_by_count(
+            readout.cut(
+                tree,
+                k,
+                clean=not args.no_clean,
+                min_fragment_faces=args.min_fragment_faces,
+            )
         )
         np.save(out_dir / f"face_labels_k{k:02d}.npy", labels)
         export_part_meshes(remesh_v, remesh_f, labels, out_dir / f"k{k:02d}", explosion=args.explosion)
