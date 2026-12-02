@@ -60,15 +60,18 @@ Download the released TENON checkpoints from [`weihan1/tenon_checkpoints`](https
 
 ```bash
 # Download all TENON checkpoints (mesh segmentation + image & point-cloud generation)
-huggingface-cli download weihan1/tenon_checkpoints --local-dir checkpoints
+hf download weihan1/tenon_checkpoints --local-dir checkpoints
 
 # Or download only mesh segmentation + single-image generation
-huggingface-cli download weihan1/tenon_checkpoints \
+hf download weihan1/tenon_checkpoints \
     --include "vae_512/*" "ss_flow_image_stage2/*" "shape_flow_image/*" \
     --local-dir checkpoints
 ```
 
-Public pretrained backbones (`microsoft/TRELLIS.2-4B`, `microsoft/TRELLIS-image-large`, and `camenduru/dinov3-vitl16-pretrain-lvd1689m`) are fetched automatically from Hugging Face on first use. For point-cloud models, `bash setup.sh --utonia` automatically downloads `utonia.pth` from [`Pointcept/utonia`](https://huggingface.co/Pointcept/utonia) into `checkpoints/pretrained/utonia.pth`.
+Pretrained backbones (`microsoft/TRELLIS.2-4B` and `microsoft/TRELLIS-image-large`) are fetched automatically from Hugging Face on first use. For point-cloud models, `bash setup.sh --utonia` automatically downloads `utonia.pth` from [`Pointcept/utonia`](https://huggingface.co/Pointcept/utonia) into `checkpoints/pretrained/utonia.pth`.
+
+> [!IMPORTANT]
+> **Gated Hugging Face Models (Single-Image Generation & Texturing):** `microsoft/TRELLIS.2-4B` loads [`facebook/dinov3-vitl16-pretrain-lvd1689m`](https://huggingface.co/facebook/dinov3-vitl16-pretrain-lvd1689m) and [`briaai/RMBG-2.0`](https://huggingface.co/briaai/RMBG-2.0) at startup for single-image inference (`inference/generate_from_image.py`, `examples/reproduce_website_laptop.py`) and PBR texturing (`texture_mesh.py`). Accept the license terms on both Hugging Face pages and authenticate first via `hf auth login` (or set `HF_TOKEN`). Mesh segmentation (`inference/segment_mesh.py`) and point-cloud generation (`inference/generate_from_pointcloud.py`) do not require these gated models.
 
 ```text
 checkpoints/
