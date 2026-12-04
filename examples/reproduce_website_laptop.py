@@ -80,7 +80,7 @@ def _extract_mixed_depth_keys(tree, raw_vertices, *, fine_k: int = 150, min_voxe
     return clean_face_labels(face_labels, tree.pair_a, tree.pair_b, min_keep=min_keep)
 
 
-def _remove_floating_specks(v_zup, faces, label_dict: dict[str, "np.ndarray"], margin: float = 0.005):
+def _remove_floating_specks(v_zup, faces, label_dict: dict[str, "np.ndarray"], margin: float = 0.0):
     """Drop tiny disconnected mesh components strictly outside the main component's bbox."""
     import numpy as np
     from scipy.sparse import coo_matrix
@@ -275,6 +275,28 @@ def _split_group_x(v, f, labels, group_id: int, x_thresh: float):
     return _canonical(labels)
 
 
+def _split_merged_key_pair(v, f, labels, x_thresh: float = 0.205):
+    """Split the inspected merged outer keycap pair along x_thresh by spatial footprint."""
+    import numpy as np
+
+    labels = labels.copy()
+    counts = np.bincount(labels)
+    housing = set(np.argsort(-counts)[:2].tolist())
+    centers = v[f].mean(axis=1)
+    for pid in range(len(counts)):
+        if pid in housing or counts[pid] == 0:
+            continue
+        mask = labels == pid
+        c = centers[mask]
+        x0, x1 = float(c[:, 0].min()), float(c[:, 0].max())
+        y_med = float(np.median(c[:, 1]))
+        if x0 <= 0.165 and x1 >= 0.245 and -0.30 <= y_med <= -0.19:
+            labels[mask & (centers[:, 0] > x_thresh)] = int(labels.max()) + 1
+            print(f"  [split] split merged keycap pair pid={pid} at x={x_thresh}", flush=True)
+            break
+    return _canonical(labels)
+
+
 def _fair_part(vertices, faces):
     """Bounded per-key boundary + Taubin smoothing with anti-flip/area-collapse backoff."""
     import numpy as np
@@ -385,6 +407,126 @@ def _export_curated_81(v_zup, faces, labels, out_dir: Path, explosion: float = 0
     exploded.export(out_dir / "exploded.glb", file_type="glb")
 
 
+def _export_textured_parts(
+    whole_yup,
+    textured_whole,
+    tex_to_whole_face,
+    labels,
+    out_dir: Path,
+    plain_parts_dir: Path | None = None,
+    explosion: float = 0.25,
+    retouch_screen: bool = True,
+) -> None:
+    """Export per-part textured GLBs with welded-surface normals and optional blue-glass screen retouch."""
+    import numpy as np
+    import trimesh
+    from scipy.spatial import cKDTree
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    uniq = np.unique(labels)
+    tex_labels = labels[tex_to_whole_face]
+    tex_v = np.asarray(textured_whole.vertices, dtype=np.float64)
+    tex_f = np.asarray(textured_whole.faces, dtype=np.int64)
+    tex_uv = np.asarray(textured_whole.visual.uv) if getattr(textured_whole.visual, "uv", None) is not None else None
+    tex_mat = getattr(textured_whole.visual, "material", None)
+
+    v_yup_all = np.asarray(whole_yup.vertices, dtype=np.float64)
+    center = 0.5 * (v_yup_all.min(axis=0) + v_yup_all.max(axis=0))
+    extent = float(np.ptp(v_yup_all, axis=0).max()) or 1.0
+
+    # Identify lid among top-2 largest parts by mean Y (in Y-up)
+    counts = {int(p): int((labels == p).sum()) for p in uniq}
+    top2 = sorted(counts, key=lambda p: -counts[p])[:2]
+    if len(top2) == 2:
+        y0 = float(v_yup_all[np.asarray(whole_yup.faces)[labels == top2[0]].ravel(), 1].mean())
+        y1 = float(v_yup_all[np.asarray(whole_yup.faces)[labels == top2[1]].ravel(), 1].mean())
+        lid_pid = top2[0] if y0 > y1 else top2[1]
+    else:
+        lid_pid = top2[0] if top2 else -1
+
+    assembled = trimesh.Scene()
+    exploded = trimesh.Scene()
+    screen_normal = np.array([0.0, 0.4833608354, 0.8754212145], dtype=np.float64)
+
+    for p in uniq:
+        pid = int(p)
+        sel = np.flatnonzero(tex_labels == pid)
+        if not len(sel):
+            continue
+        sub_f = tex_f[sel]
+        used, inv = np.unique(sub_f.reshape(-1), return_inverse=True)
+        local_v = tex_v[used].copy()
+        local_f = inv.reshape(-1, 3)
+        local_uv = tex_uv[used] if tex_uv is not None else None
+
+        # Transfer bounded fairing displacements & welded-surface normals from the plain part mesh
+        local_normals = None
+        if plain_parts_dir is not None and (plain_parts_dir / f"part_{pid:03d}.ply").is_file():
+            plain_part = trimesh.load(plain_parts_dir / f"part_{pid:03d}.ply", force="mesh", process=False)
+            orig_sel = np.flatnonzero(labels == pid)
+            orig_used = np.unique(np.asarray(whole_yup.faces)[orig_sel].reshape(-1))
+            orig_v = v_yup_all[orig_used]
+            if len(orig_v) == len(plain_part.vertices):
+                _, near = cKDTree(orig_v).query(local_v, workers=4)
+                local_v = np.asarray(plain_part.vertices, dtype=np.float64)[near]
+                local_normals = np.asarray(plain_part.vertex_normals, dtype=np.float64)[near]
+            else:
+                _, near = cKDTree(np.asarray(plain_part.vertices, dtype=np.float64)).query(local_v, workers=4)
+                local_normals = np.asarray(plain_part.vertex_normals, dtype=np.float64)[near]
+
+        visual = trimesh.visual.TextureVisuals(uv=local_uv, material=tex_mat) if tex_mat is not None else None
+        part_mesh = trimesh.Trimesh(
+            vertices=local_v,
+            faces=local_f,
+            vertex_normals=local_normals,
+            visual=visual,
+            process=False,
+        )
+
+        meshes_for_part = [part_mesh]
+        if retouch_screen and pid == lid_pid:
+            c = part_mesh.triangles_center
+            glass = (
+                (np.abs(c @ screen_normal + 0.2854) < 0.0015)
+                & (c[:, 0] > -0.452)
+                & (c[:, 0] < 0.470)
+                & (c[:, 1] > -0.183)
+                & (c[:, 1] < 0.2605)
+            )
+            if 20_000 < int(glass.sum()) < len(part_mesh.faces):
+                frame = part_mesh.submesh([np.flatnonzero(~glass)], append=True, repair=False)
+                screen = part_mesh.submesh([np.flatnonzero(glass)], append=True, repair=False)
+                if tex_mat is not None:
+                    frame.visual.material = tex_mat
+                screen.visual = trimesh.visual.TextureVisuals(
+                    material=trimesh.visual.material.PBRMaterial(
+                        name="Curated blue screen",
+                        baseColorFactor=[3, 7, 14, 255],
+                        metallicFactor=0.0,
+                        roughnessFactor=0.48,
+                        doubleSided=True,
+                    )
+                )
+                screen.vertex_normals = np.tile(screen_normal, (len(screen.vertices), 1))
+                meshes_for_part = [frame, screen]
+
+        node = f"part_{pid:03d}"
+        assembled.graph.update(frame_to=node, frame_from="world")
+        direction = local_v.mean(axis=0) - center
+        norm = float(np.linalg.norm(direction))
+        shift = (direction / norm if norm > 1e-8 * extent else np.array([0.0, 1.0, 0.0])) * explosion * extent
+        tf = np.eye(4)
+        tf[:3, 3] = shift
+        exploded.graph.update(frame_to=node, frame_from="world", matrix=tf)
+        for j, m in enumerate(meshes_for_part):
+            gname = f"{node}_mesh_{j}"
+            assembled.add_geometry(m, node_name=gname, geom_name=gname, parent_node_name=node)
+            exploded.add_geometry(m, node_name=gname, geom_name=gname, parent_node_name=node)
+
+    assembled.export(out_dir / "assembled_textured.glb", file_type="glb", include_normals=True)
+    exploded.export(out_dir / "exploded_textured.glb", file_type="glb", include_normals=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
@@ -409,14 +551,30 @@ def main() -> int:
     parser.add_argument("--explosion", type=float, default=0.25)
     parser.add_argument("--no-fairing", action="store_true", help="Skip per-key bounded mesh fairing on fine keys")
     parser.add_argument(
+        "--no-split-merged",
+        action="store_true",
+        help="Skip the default spatial-footprint split of the merged outer key pair at x=0.205",
+    )
+    parser.add_argument(
         "--split-group",
         default="",
-        help="Optional 'group_id:x_thresh' plane split for a merged key pair (e.g. '53:0.205')",
+        help="Optional explicit 'group_id:x_thresh' plane split override (e.g. '53:0.205')",
+    )
+    parser.add_argument(
+        "--coords-cache",
+        type=Path,
+        default=None,
+        help="Optional pre-saved 32^3 sparse coords .npz (key 'coords') for cross-GPU bit-exact reproduction",
     )
     parser.add_argument(
         "--texture",
         action="store_true",
-        help="Also run stock TRELLIS.2 PBR texturing (1024 / 4K atlas) on the speck-free laptop mesh",
+        help="Also run stock TRELLIS.2 PBR texturing (1024 / 4K atlas) and export per-part textured GLBs",
+    )
+    parser.add_argument(
+        "--no-screen-retouch",
+        action="store_true",
+        help="With --texture, keep raw baked display pixels instead of the website's clean blue-glass screen plane",
     )
     args = parser.parse_args()
 
@@ -441,25 +599,39 @@ def main() -> int:
     out_dir = args.out.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Sparse structure (image -> 32^3 coords)
-    print("[1/6] Generating sparse structure...", flush=True)
-    pipe = Trellis2ImageTo3DPipeline.from_pretrained("microsoft/TRELLIS.2-4B")
-    ss_ckpt = example_parts._resolve_ss_ckpt(str(args.ss_checkpoint.expanduser().resolve()))
-    example_parts._load_ss_ckpt(pipe, ss_ckpt)
-    pipe.cuda()
+    # 1. Sparse structure (image -> 32^3 coords, or reuse --coords-cache)
     with Image.open(args.image) as src_img:
         src_img = src_img.copy()
-    with torch.inference_mode():
-        with torch.autocast(device_type="cuda", dtype=torch.float16):
+    if args.coords_cache is not None:
+        print(f"[1/6] Loading cached 32^3 sparse structure from {args.coords_cache}...", flush=True)
+        coords_np = np.load(args.coords_cache.expanduser().resolve())["coords"].astype(np.int32)
+        coords_cpu = torch.from_numpy(coords_np)
+        # Preprocess image cleanly without running SS flow
+        pipe = Trellis2ImageTo3DPipeline.from_pretrained("microsoft/TRELLIS.2-4B")
+        pipe.cuda()
+        with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.float16):
             processed = pipe.preprocess_image(src_img)
-        torch.manual_seed(args.seed)
-        cond_ss = pipe.get_cond([processed], 512)
-        coords = pipe.sample_sparse_structure(cond_ss, 32, 1, {})
-    coords_cpu = coords.detach().to("cpu", torch.int32)
+        del pipe
+        gc.collect()
+        torch.cuda.empty_cache()
+    else:
+        print("[1/6] Generating sparse structure...", flush=True)
+        pipe = Trellis2ImageTo3DPipeline.from_pretrained("microsoft/TRELLIS.2-4B")
+        ss_ckpt = example_parts._resolve_ss_ckpt(str(args.ss_checkpoint.expanduser().resolve()))
+        example_parts._load_ss_ckpt(pipe, ss_ckpt)
+        pipe.cuda()
+        with torch.inference_mode():
+            with torch.autocast(device_type="cuda", dtype=torch.float16):
+                processed = pipe.preprocess_image(src_img)
+            torch.manual_seed(args.seed)
+            cond_ss = pipe.get_cond([processed], 512)
+            coords = pipe.sample_sparse_structure(cond_ss, 32, 1, {})
+        coords_cpu = coords.detach().to("cpu", torch.int32)
+        del pipe, cond_ss, coords
+        gc.collect()
+        torch.cuda.empty_cache()
+    np.savez_compressed(out_dir / "coords_32.npz", coords=coords_cpu.numpy())
     processed.save(out_dir / "input_preprocessed.png")
-    del pipe, cond_ss, coords
-    gc.collect()
-    torch.cuda.empty_cache()
 
     # 2. Co-latent shape flow + VAE decode
     print(f"[2/6] Generating co-latent ({len(coords_cpu):,} voxels) & decoding...", flush=True)
@@ -545,6 +717,8 @@ def main() -> int:
     if args.split_group.strip():
         gid_str, x_str = args.split_group.split(":", 1)
         curated_keys = _split_group_x(v_zup, f_clean, spatial_keys, int(gid_str), float(x_str))
+    elif not args.no_split_merged:
+        curated_keys = _split_merged_key_pair(v_zup, f_clean, spatial_keys)
     else:
         curated_keys = spatial_keys
     n_paper = int(clean_labels["paper_keys"].max()) + 1
@@ -579,6 +753,7 @@ def main() -> int:
 
     if args.texture:
         print("[texture] Running stock TRELLIS.2 PBR texturing (1024 / 4K atlas)...", flush=True)
+        from scipy.spatial import cKDTree
         from trellis2.pipelines import Trellis2TexturingPipeline
 
         tex_pipe = Trellis2TexturingPipeline.from_pretrained(
@@ -600,6 +775,41 @@ def main() -> int:
             )
         textured.export(out_dir / "textured.glb")
         print(f"  [texture] saved {out_dir / 'textured.glb'}", flush=True)
+
+        # Map textured faces back onto mesh.obj coordinates and export curated per-part textured GLBs
+        v_d = v_yup.astype(np.float64)
+        c_n = 0.5 * (v_d.min(axis=0) + v_d.max(axis=0))
+        s_n = 0.99999 / float(np.ptp(v_d, axis=0).max())
+        src_norm_centers = (src_mesh.triangles_center - c_n) * s_n
+        tex_mesh = textured if isinstance(textured, trimesh.Trimesh) else textured.to_geometry()
+        dists, tex_to_whole_face = cKDTree(src_norm_centers).query(tex_mesh.triangles_center, workers=4)
+        tex_mesh.vertices = np.asarray(tex_mesh.vertices, dtype=np.float64) / s_n + c_n
+        print(f"  [texture] mapped {len(tex_mesh.faces):,} faces (max_dist={dists.max():.2e})", flush=True)
+
+        retouch = not args.no_screen_retouch
+        for name in ("k02", "k03", "k08"):
+            lab = np.load(out_dir / f"face_labels_{name}.npy")
+            _export_textured_parts(
+                src_mesh,
+                tex_mesh,
+                tex_to_whole_face,
+                lab,
+                out_dir / name,
+                plain_parts_dir=out_dir / name / "parts",
+                explosion=args.explosion,
+                retouch_screen=retouch,
+            )
+        _export_textured_parts(
+            src_mesh,
+            tex_mesh,
+            tex_to_whole_face,
+            curated_keys,
+            curated_dir,
+            plain_parts_dir=curated_dir / "parts",
+            explosion=args.explosion,
+            retouch_screen=retouch,
+        )
+        print(f"  [texture] exported per-part textured GLBs for k02, k03, k08, k{n_curated:02d}", flush=True)
 
     info = {
         "image": str(args.image),
