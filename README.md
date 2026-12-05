@@ -144,6 +144,24 @@ python inference/generate_from_pointcloud.py \
     --ks 2,4,8,9
 ```
 
+### 🔍 Automatic Granularity Selection (In-the-Wild Assets)
+Not sure what part count $K$ to request for a custom asset? Pass `--auto-k` to any of the three inference scripts (`generate_from_image.py`, `generate_from_pointcloud.py`, or `segment_mesh.py`):
+
+```bash
+python inference/generate_from_image.py \
+    --image my_object.png \
+    --out outputs/my_object \
+    --auto-k
+```
+
+Every inference run saves the Ward dendrogram merge costs (`ward_merge_costs.npy`). With `--auto-k`, TENON sweeps $K \in [3, 16]$ on the cached Ward tree, scores each cut by its **Ward merge-cost gap** $\text{cost}(K \to K{-}1) / \text{cost}(K{+}1 \to K)$, rejects cuts that split thin inner/outer remesh skins into nested shells, writes the full per-$K$ table to `best_k.json`, and exports the top-ranked candidates (`--auto-k-top`, default `3`; tune the search range with `--auto-k-min` / `--auto-k-max`). You can also re-run the selector standalone on any existing output directory without re-running inference:
+
+```bash
+python inference/select_parts_k.py outputs/my_object --k-min 3 --k-max 16
+```
+
+*(Tip: `best_k.json` also saves the full per-$K$ table alongside `face_labels_kXX.npy`—or if you want semantic selection for a specific object, you can even render the candidate cuts and ask your coding agent to pick the cleanest granularity by eye!)*
+
 ### 🎨 Optional: PBR Texturing with Pretrained TRELLIS.2
 Any generated mesh (`outputs/industrial_robot_arm/mesh.obj`) can be textured directly using the stock TRELLIS.2 texturing pipeline without fine-tuning:
 
@@ -165,6 +183,7 @@ tenon/
 │   ├── generate_from_image.py       # Single image -> 3D parts
 │   ├── segment_mesh.py              # Existing 3D mesh -> segmented parts (materials preserved)
 │   ├── generate_from_pointcloud.py  # Partial point cloud -> 3D parts
+│   ├── select_parts_k.py            # Auto-select natural part count K from Ward merge costs
 │   ├── readout.py                   # Voxel Ward hierarchy, fragment removal, VAE feature readout
 │   └── remesh.py                    # Narrow-band dual-contouring remeshing & fast OBJ I/O
 ├── texture_mesh.py                  # Optional stock TRELLIS.2 PBR texturing

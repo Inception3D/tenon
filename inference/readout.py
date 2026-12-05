@@ -31,6 +31,7 @@ class ReadoutTree:
     pair_b: np.ndarray
     n_cells: int
     graph_components: int
+    merge_costs: np.ndarray | None = None  # Last <=64 Ward merge distances for auto-K selection
 
 
 def unit_rows_inplace(x: np.ndarray, chunk: int = 1024) -> np.ndarray:
@@ -193,8 +194,9 @@ def build_tree(
     _, nn = cKDTree(raw_vertices).query(centres, k=PROJECTION_K)
     vox = unit_rows_inplace(embedding)
     graph, n_cells, components = lattice_adjacency(raw_vertices, NEIGHBOURHOOD)
-    children = ward_tree(vox, graph, n_threads=ward_threads)
-    del graph, vox
+    children, distances = ward_tree(vox, graph, return_distance=True, n_threads=ward_threads)
+    merge_costs = np.asarray(distances[-64:], dtype=np.float64).copy()
+    del graph, vox, distances
     pair_a, pair_b = vertex_face_pairs(faces)
     return ReadoutTree(
         children=children,
@@ -204,6 +206,7 @@ def build_tree(
         pair_b=pair_b,
         n_cells=int(n_cells),
         graph_components=int(components),
+        merge_costs=merge_costs,
     )
 
 

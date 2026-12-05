@@ -100,7 +100,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--image", type=Path, required=True, help="Input RGB or RGBA image")
     parser.add_argument("--out", type=Path, required=True, help="Output directory")
-    parser.add_argument("--ks", default="4,8", help="Comma-separated part counts to extract from the shared Ward tree")
+    parser.add_argument(
+        "--ks",
+        default=None,
+        help="Comma-separated part counts to extract from the shared Ward tree (default: 4,8; optional with --auto-k)",
+    )
+    parser.add_argument(
+        "--auto-k",
+        action="store_true",
+        help="Automatically select natural part count(s) via Ward merge-cost gap + nested-shell rejection (saves best_k.json)",
+    )
+    parser.add_argument("--auto-k-min", type=int, default=3, help="Minimum candidate K for --auto-k (default: 3)")
+    parser.add_argument("--auto-k-max", type=int, default=16, help="Maximum candidate K for --auto-k (default: 16)")
+    parser.add_argument("--auto-k-top", type=int, default=3, help="Number of top auto-selected K cuts to export (default: 3)")
+    parser.add_argument("--auto-shell-vox", type=float, default=6.0, help="Nested-shell rejection threshold in 512-voxel units (default: 6.0)")
     parser.add_argument("--ss-checkpoint", type=Path,
                         default=REPO_ROOT / "checkpoints/ss_flow_image_stage2/ckpts/denoiser_ema0.9999_step0050000.pt")
     parser.add_argument("--partflow-run", type=Path, default=REPO_ROOT / "checkpoints/shape_flow_image")
@@ -124,8 +137,18 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    ks = sorted({int(x) for x in args.ks.split(",") if x.strip()})
-    if not ks or min(ks) < 1:
+    explicit_ks = (
+        sorted({int(x) for x in args.ks.split(",") if x.strip()})
+        if args.ks is not None
+        else ([] if args.auto_k else [4, 8])
+    )
+    if args.auto_k:
+        if args.auto_k_min < 2 or args.auto_k_min > args.auto_k_max:
+            raise SystemExit("--auto-k-min must be >= 2 and <= --auto-k-max")
+        cut_ks = sorted(set(explicit_ks) | set(range(args.auto_k_min, args.auto_k_max + 1)))
+    else:
+        cut_ks = explicit_ks
+    if not cut_ks or min(cut_ks) < 1:
         raise SystemExit("--ks must contain positive integers")
     os.environ["TENON_VAE_RUN"] = str(args.vae_run.expanduser().resolve())
 
@@ -227,11 +250,14 @@ def main() -> int:
     torch.cuda.empty_cache()
 
     # 4. Build voxel Ward hierarchy once, cut at every requested K
-    print(f"[4/4] Building voxel Ward hierarchy & extracting K={ks}...", flush=True)
+    print(f"[4/4] Building voxel Ward hierarchy & extracting K={cut_ks}...", flush=True)
     tree = readout.build_tree(remesh_v, remesh_f, raw_vertices, embedding, ward_threads=args.ward_threads)
     del embedding
-    produced = {}
-    for k in ks:
+    if tree.merge_costs is not None:
+        np.save(out_dir / "ward_merge_costs.npy", tree.merge_costs)
+
+    cut_labels: dict[int, np.ndarray] = {}
+    for k in cut_ks:
         labels = rank_labels_by_count(
             readout.cut(
                 tree,
@@ -241,6 +267,34 @@ def main() -> int:
             )
         )
         np.save(out_dir / f"face_labels_k{k:02d}.npy", labels)
+        cut_labels[k] = labels
+
+    auto_result = None
+    if args.auto_k:
+        from inference import select_parts_k
+
+        tri = remesh_v[remesh_f]
+        centroids = tri.mean(axis=1)
+        area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+        auto_result = select_parts_k.select_from_labels(
+            centroids,
+            area,
+            tree.merge_costs,
+            cut_labels,
+            k_min=args.auto_k_min,
+            k_max=args.auto_k_max,
+            shell_vox=args.auto_shell_vox,
+            top=args.auto_k_top,
+            out_json=out_dir / "best_k.json",
+        )
+        select_parts_k.print_summary(auto_result)
+        export_ks = sorted(set(explicit_ks) | set(auto_result["candidates"]))
+    else:
+        export_ks = explicit_ks
+
+    produced = {}
+    for k in export_ks:
+        labels = cut_labels[k]
         export_part_meshes(remesh_v, remesh_f, labels, out_dir / f"k{k:02d}", explosion=args.explosion)
         produced[str(k)] = int(len(np.unique(labels)))
         print(f"  K={k}: exported {produced[str(k)]} parts -> {out_dir / f'k{k:02d}'}", flush=True)
@@ -254,6 +308,12 @@ def main() -> int:
         "min_fragment_faces": args.min_fragment_faces,
         "produced_parts": produced,
     }
+    if auto_result is not None:
+        info["auto_k"] = {
+            "best_k": auto_result["best_k"],
+            "candidates": auto_result["candidates"],
+            "all_rejected": auto_result["all_rejected"],
+        }
     (out_dir / "info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     print(f"Done! Outputs saved in {out_dir}", flush=True)
     return 0

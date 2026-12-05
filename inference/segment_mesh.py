@@ -255,6 +255,15 @@ def main() -> int:
         help="Comma-separated res:K (e.g. 512:8) or bare K (e.g. 8) list for textured GLB export",
     )
     parser.add_argument(
+        "--auto-k",
+        action="store_true",
+        help="Automatically select best K via Ward merge-cost gap + nested-shell rejection (saves best_k.json and exports best_k)",
+    )
+    parser.add_argument("--auto-k-min", type=int, default=3, help="Minimum candidate K for --auto-k (default: 3)")
+    parser.add_argument("--auto-k-max", type=int, default=16, help="Maximum candidate K for --auto-k (default: 16)")
+    parser.add_argument("--auto-k-top", type=int, default=3, help="Number of top candidate K values recorded in best_k.json (default: 3)")
+    parser.add_argument("--auto-shell-vox", type=float, default=6.0, help="Nested-shell rejection threshold in 512-voxel units (default: 6.0)")
+    parser.add_argument(
         "--input-frame",
         choices=("canonical_zup", "canonical_zup_from_zdown", "source"),
         default="canonical_zup",
@@ -273,6 +282,10 @@ def main() -> int:
 
     resolutions = [int(r) for r in args.resolutions.split(",") if r.strip()]
     ks = sorted({int(k) for k in args.ks.split(",") if k.strip()})
+    if args.auto_k:
+        if args.auto_k_min < 2 or args.auto_k_min > args.auto_k_max:
+            raise ValueError("--auto-k-min must be >= 2 and <= --auto-k-max")
+        ks = sorted(set(ks) | set(range(args.auto_k_min, args.auto_k_max + 1)))
     export_items = _parse_export_ks(args.export_ks, resolutions)
     if any(k < 1 for k in ks) or any(k < 1 for _, k in export_items):
         raise ValueError("All requested K values must be >= 1")
@@ -362,6 +375,24 @@ def main() -> int:
             f"{info['seconds']}s (Ward {info['ward_seconds']}s)",
             flush=True,
         )
+
+    if args.auto_k:
+        from inference import select_parts_k
+
+        for res in resolutions:
+            out = args.out / f"res{res}"
+            print(f"[auto-k] res{res}: selecting best K in [{args.auto_k_min}, {args.auto_k_max}]...", flush=True)
+            auto_result = select_parts_k.select(
+                out,
+                k_min=args.auto_k_min,
+                k_max=args.auto_k_max,
+                shell_vox=args.auto_shell_vox,
+                top=args.auto_k_top,
+            )
+            select_parts_k.print_summary(auto_result)
+            pair = (res, auto_result["best_k"])
+            if pair not in export_items:
+                export_items.append(pair)
 
     for res, k in export_items:
         out = args.out / f"res{res}"
