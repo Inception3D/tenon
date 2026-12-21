@@ -20,18 +20,22 @@ from pathlib import Path
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_SCRIPTS_DIR))
-from _common import clean_runtime_env, ensure_dir, load_runtime_config, parse_config_arg, pick_best_gpu, rot_z
+from _common import (
+    check_placement_consistency,
+    clean_runtime_env,
+    ensure_dir,
+    load_runtime_config,
+    maybe_reexec_python,
+    parse_config_arg,
+    pick_best_gpu,
+    rot_z,
+    validate_safe_name,
+)
 
 
 def _maybe_reexec():
-    if os.environ.get("_REAL2SIM_IN_SIM_ENV") == "1":
-        return
     cfg = load_runtime_config(parse_config_arg())
-    target_py = Path(cfg["environments"]["sim_python"]).resolve()
-    cur_py = Path(sys.executable).resolve()
-    if cur_py != target_py and target_py.is_file():
-        env = clean_runtime_env({"_REAL2SIM_IN_SIM_ENV": "1", "MUJOCO_GL": "egl"})
-        os.execvpe(str(target_py), [str(target_py), *sys.argv], env)
+    maybe_reexec_python(cfg["environments"]["sim_python"], "_REAL2SIM_IN_SIM_ENV", {"MUJOCO_GL": "egl"})
 
 
 _maybe_reexec()
@@ -48,9 +52,9 @@ def _validate_joint_spec(spec: dict, spec_p: Path) -> None:
         raise ValueError(f"{spec_p}: 'links' must be non-empty")
     link_names = set()
     for L in links:
-        name = L.get("name")
-        if not name or name in link_names:
-            raise ValueError(f"{spec_p}: duplicate or missing link name: {name!r}")
+        name = validate_safe_name(L.get("name", ""), "link name")
+        if name in link_names:
+            raise ValueError(f"{spec_p}: duplicate link name: {name!r}")
         link_names.add(name)
         if not (pdir / L["mesh"]).is_file():
             raise FileNotFoundError(f"{spec_p}: missing mesh {pdir / L['mesh']}")
@@ -58,7 +62,7 @@ def _validate_joint_spec(spec: dict, spec_p: Path) -> None:
             raise ValueError(f"{spec_p}: link {name!r} must have positive mass")
     attached_children = set()
     for j in spec.get("joints", []):
-        jname = j.get("name", "<unnamed>")
+        jname = validate_safe_name(j.get("name", ""), "joint name")
         jtype = j.get("type")
         if jtype not in ("fixed", "free", "revolute", "prismatic"):
             raise ValueError(f"{spec_p}: joint {jname!r} invalid type {jtype!r}")
@@ -147,10 +151,11 @@ def _exact_attachment_pose(obj_dir: Path, sim_dir: Path):
               = R_yaw @ p_sim + (translation_room - R_yaw @ t_compile)
     """
     reg = json.loads((obj_dir / "registration.json").read_text())
+    spec = json.loads((obj_dir / "joint_spec.json").read_text())
     binfo = json.loads((sim_dir / "build_info.json").read_text())
+    _, t_room_list, yaw_deg, _ = check_placement_consistency(reg, spec, obj_dir.name, binfo=binfo)
     t_compile = np.asarray(binfo["transform"]["t"], dtype=np.float64)
-    t_room = np.asarray(reg["translation_room"], dtype=np.float64)
-    yaw_deg = float(reg.get("yaw_deg", 0.0))
+    t_room = np.asarray(t_room_list, dtype=np.float64)
     R_yaw = rot_z(math.radians(yaw_deg))
     attach_room = t_room - R_yaw @ t_compile
     return attach_room, yaw_deg, reg, binfo
@@ -641,11 +646,11 @@ def main():
     state_p = work / "_compile_state.json"
     prev_state = json.loads(state_p.read_text()) if state_p.is_file() else {}
     shell_json = args.room_shell_json or (Path(prev_state["room_shell_json"]) if prev_state.get("room_shell_json") else None)
-    shell_py = args.room_shell_py or (Path(prev_state["room_shell_py"]) if prev_state.get("room_shell_py") else None)
+    # Never auto-execute persisted Python scripts from _compile_state.json; require explicit --room-shell-py per run!
+    shell_py = args.room_shell_py
     base_blend = args.base_blend or (Path(prev_state["base_blend"]) if prev_state.get("base_blend") else None)
     state_p.write_text(json.dumps({
         "room_shell_json": str(shell_json.resolve()) if shell_json else None,
-        "room_shell_py": str(shell_py.resolve()) if shell_py else None,
         "base_blend": str(base_blend.resolve()) if base_blend else None,
     }, indent=2))
 

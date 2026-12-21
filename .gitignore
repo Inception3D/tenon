@@ -16,6 +16,7 @@ inference/_fast_obj_io_*.so
 
 # External repos cloned by setup.sh (matches both directory and local symlink)
 /Utonia
+/aha-3d
 
 # Checkpoints, datasets, and run outputs
 /checkpoints/

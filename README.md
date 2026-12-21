@@ -37,7 +37,7 @@ conda activate tenon
 pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
 
 # 2. Install Python deps, CUDA extensions (flash-attn, nvdiffrast, nvdiffrec,
-#    CuMesh, FlexGEMM, o-voxel), and compile local C/C++ helpers
+#    CuMesh, FlexGEMM, o-voxel), compile local C/C++ helpers, and clone ./aha-3d
 bash setup.sh --all
 ```
 
@@ -194,7 +194,7 @@ tenon/
 ├── agglo_cluster_custom/            # Fast OpenMP C++ connectivity-constrained Ward clustering
 ├── data_toolkit/                    # Minimal preprocessing scripts for training datasets
 ├── reprod/                          # Paper benchmark reproduction (Tables 1–3 & Fig. 7) — see reprod/README.md
-├── .agents/skills/real2sim/         # Real2Sim agent skill (single image -> 3D parts -> MuJoCo MJCF, URDF & Blender)
+├── .agents/skills/real2sim/         # Real2Sim agent skill (single-image & AHA-3D scene -> MuJoCo MJCF, URDF & Cycles)
 └── setup.sh                         # Fresh environment installer
 ```
 
@@ -202,7 +202,7 @@ tenon/
 
 ## 🤖 Real2Sim Agent Skill
 
-This repository ships a self-contained Agent Skill under [`.agents/skills/real2sim/`](.agents/skills/real2sim/SKILL.md) (symlinked at `.codex/skills/real2sim` for Codex CLI discovery) that connects TENON's single-image compositional 3D part generation to **CoACD + MuJoCo (MJCF) + URDF + optional Blender/Cycles** physics simulation and automated verification. See **[`.agents/skills/real2sim/SKILL.md`](.agents/skills/real2sim/SKILL.md)** for setup and end-to-end usage.
+This repository ships an image-only Agent Skill under [`.agents/skills/real2sim/`](.agents/skills/real2sim/SKILL.md) (symlinked at `.codex/skills/real2sim` for Codex CLI discovery) that connects TENON's single-image compositional 3D part generation to **CoACD + MuJoCo (MJCF) + URDF + Blender/Cycles** physics simulation and verification—supporting both **single-object photos** and **full-scene videos/images** via [`AHA-3D`](https://github.com/KevinXu02/aha-3d) (cloned into `./aha-3d` by `bash setup.sh --all` or `bash setup.sh --aha3d`). See **[`.agents/skills/real2sim/SKILL.md`](.agents/skills/real2sim/SKILL.md)** for end-to-end instructions.
 
 ---
 
@@ -245,7 +245,7 @@ python train.py --config configs/shape_flow_pointcloud.json --data_dir "$PC_SHAP
 
 ## 🙏 Acknowledgements
 
-This codebase builds on [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) (Microsoft) and uses [Utonia](https://github.com/Pointcept/Utonia) for point-cloud conditioning.
+This codebase builds on [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) (Microsoft), uses [Utonia](https://github.com/Pointcept/Utonia) for point-cloud conditioning, and pairs with [AHA-3D](https://github.com/KevinXu02/aha-3d) (Apache-2.0) for scene-level Real2Sim layout and shell reconstruction.
 
 ## 📖 Citation
 

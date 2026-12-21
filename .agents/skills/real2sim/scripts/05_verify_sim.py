@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Stage 5: Multi-Modal QA & Physics-in-the-Loop Verification for Image-to-Sim Assets.
+"""Stage 5: Multi-Modal QA & Physics-in-the-Loop Verification for Image-to-Sim Assets & Scenes.
 
 Enforces strict pass/fail gates (exits with status 1 if any required gate fails) and writes `qa/qa_report.json`:
-  Gate 1 (Manifest & Support Hygiene):
+  Gate 1 (Manifest, Placement & Scene Fit Hygiene):
     • Every requested manifest object must have compiled sim/scene.xml + registration.json
-    • Checks support gap (<= 2.5 cm)
+    • Checks support gap (<= 2.5 cm) and floor clearance (>= -0.5 cm below scene z_floor)
+    • In `aha3d-scene` mode, checks live median proxy-to-mesh triangle fit error (<= 5.0 cm)
     • Checks that objects marked `articulated: true` actually have >= 1 non-fixed actuator
   Gate 2 (Live MuJoCo Physics & Joint Rollout — via system ffmpeg, zero imageio_ffmpeg dependency):
     • 1.0 s (500-step) gravity settling: checks NaNs, per-step max drift (< 1.5 cm), and quaternion tilt (< 5.0 deg)
@@ -27,18 +28,20 @@ from pathlib import Path
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_SCRIPTS_DIR))
-from _common import clean_runtime_env, ensure_dir, load_runtime_config, parse_config_arg
+from _common import (
+    check_placement_consistency,
+    ensure_dir,
+    load_runtime_config,
+    maybe_reexec_python,
+    parse_config_arg,
+    rot_z,
+    validate_mode_contract,
+)
 
 
 def _maybe_reexec():
-    if os.environ.get("_REAL2SIM_IN_SIM_ENV") == "1":
-        return
     cfg = load_runtime_config(parse_config_arg())
-    target_py = Path(cfg["environments"]["sim_python"]).resolve()
-    cur_py = Path(sys.executable).resolve()
-    if cur_py != target_py and target_py.is_file():
-        env = clean_runtime_env({"_REAL2SIM_IN_SIM_ENV": "1", "MUJOCO_GL": "egl"})
-        os.execvpe(str(target_py), [str(target_py), *sys.argv], env)
+    maybe_reexec_python(cfg["environments"]["sim_python"], "_REAL2SIM_IN_SIM_ENV", {"MUJOCO_GL": "egl"})
 
 
 _maybe_reexec()
@@ -256,8 +259,9 @@ def verify_mujoco_asset(name: str, xml_path: Path, out_dir: Path, expect_articul
 
 
 def verify_mujoco_room(room_xml: Path, out_dir: Path, expected_objects: list[str] | None = None,
-                       expected_actuators: int = 0):
-    """Step unified room XML under gravity, verify manifest/actuator coverage, sweep ALL room actuators, and render 4-view."""
+                       expected_actuators: int = 0,
+                       expected_poses: dict[str, tuple[np.ndarray, float]] | None = None):
+    """Step unified room XML under gravity, verify manifest/pose/actuator coverage, sweep ALL room actuators, and render 4-view."""
     model = mujoco.MjModel.from_xml_path(str(room_xml))
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
@@ -265,6 +269,32 @@ def verify_mujoco_room(room_xml: Path, out_dir: Path, expected_objects: list[str
     body_names = [mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, b) or "" for b in range(1, model.nbody)]
     missing_bodies = [n for n in (expected_objects or []) if not any(bn.startswith((f"{n}/", f"{n}_")) or bn == n for bn in body_names)]
     actuators_ok = (model.nu == expected_actuators) if expected_objects is not None else True
+
+    # Verify compiled scene_room.xml root-body poses match authoritative registration + build_info (catches stale room XML!)
+    pose_mismatches = []
+    for n, (exp_pos, exp_yaw_deg) in (expected_poses or {}).items():
+        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{n}/base")
+        if bid < 0:
+            for b in range(1, model.nbody):
+                bn = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, b) or ""
+                if bn.startswith(f"{n}/"):
+                    bid = b
+                    break
+        if bid < 0:
+            pose_mismatches.append({"name": n, "error": "root body not found in scene_room.xml"})
+            continue
+        act_pos = np.asarray(data.xpos[bid], dtype=np.float64)
+        pos_err_cm = float(np.linalg.norm(act_pos - exp_pos) * 100.0)
+        exp_q = np.array([math.cos(0.5 * math.radians(exp_yaw_deg)), 0.0, 0.0, math.sin(0.5 * math.radians(exp_yaw_deg))])
+        yaw_err_deg = _quat_angle_deg(exp_q, np.asarray(data.xquat[bid], dtype=np.float64))
+        if pos_err_cm > 0.5 or yaw_err_deg > 0.5:
+            pose_mismatches.append({
+                "name": n,
+                "pos_err_cm": round(pos_err_cm, 3),
+                "yaw_err_deg": round(yaw_err_deg, 3),
+                "expected_pos": [round(float(x), 4) for x in exp_pos],
+                "actual_pos": [round(float(x), 4) for x in act_pos],
+            })
 
     init_xpos, init_xquat = data.xpos.copy(), data.xquat.copy()
     nan_detected = False
@@ -336,42 +366,73 @@ def verify_mujoco_room(room_xml: Path, out_dir: Path, expected_objects: list[str
         act_meta.append((aid, aname, jtype, qadr, q_closed, q_open))
 
     sim_penetrations = {}
+    sim_peak_err = {aid: 0.0 for aid, *_ in act_meta}
+    sim_end_open_err = {aid: 0.0 for aid, *_ in act_meta}
+    sim_end_close_err = {aid: 0.0 for aid, *_ in act_meta}
+
+    def _record_contacts():
+        for ci in range(data.ncon):
+            c = data.contact[ci]
+            if c.dist < -0.005:
+                b1 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, model.geom_bodyid[c.geom1]) or str(c.geom1)
+                b2 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, model.geom_bodyid[c.geom2]) or str(c.geom2)
+                pair = tuple(sorted((b1, b2)))
+                sim_penetrations[pair] = max(sim_penetrations.get(pair, 0.0), float(-c.dist * 100.0))
+
+    # Simultaneous open (smoothstep 750 steps) + hold open (200 steps) — check contacts EVERY step (zero subsampling blind spots!)
+    for step in range(750):
+        u = step / 750.0
+        s = u * u * (3.0 - 2.0 * u)
+        for aid, _, _, qadr, qc, qo in act_meta:
+            data.ctrl[aid] = qc + s * (qo - qc)
+        mujoco.mj_step(model, data)
+        for aid, _, _, qadr, qc, qo in act_meta:
+            sim_peak_err[aid] = max(sim_peak_err[aid], abs(float(data.qpos[qadr]) - float(data.ctrl[aid])))
+        _record_contacts()
+    for step in range(200):
+        for aid, _, _, _, _, qo in act_meta:
+            data.ctrl[aid] = qo
+        mujoco.mj_step(model, data)
+        for aid, _, _, qadr, _, qo in act_meta:
+            sim_peak_err[aid] = max(sim_peak_err[aid], abs(float(data.qpos[qadr]) - qo))
+        _record_contacts()
+    for aid, _, _, qadr, _, qo in act_meta:
+        sim_end_open_err[aid] = abs(float(data.qpos[qadr]) - qo)
+
+    # Simultaneous close (smoothstep 750 steps) + hold closed (200 steps) — check contacts EVERY step!
     for step in range(750):
         u = step / 750.0
         s = u * u * (3.0 - 2.0 * u)
         for aid, _, _, _, qc, qo in act_meta:
-            data.ctrl[aid] = qc + s * (qo - qc)
+            data.ctrl[aid] = qo + s * (qc - qo)
         mujoco.mj_step(model, data)
-        if step % 10 == 0:
-            for ci in range(data.ncon):
-                c = data.contact[ci]
-                if c.dist < -0.005:
-                    b1 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, model.geom_bodyid[c.geom1]) or str(c.geom1)
-                    b2 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, model.geom_bodyid[c.geom2]) or str(c.geom2)
-                    pair = tuple(sorted((b1, b2)))
-                    sim_penetrations[pair] = max(sim_penetrations.get(pair, 0.0), float(-c.dist * 100.0))
-    for step in range(750):
-        for aid, _, _, _, _, qo in act_meta:
-            data.ctrl[aid] = qo
+        for aid, _, _, qadr, _, _ in act_meta:
+            sim_peak_err[aid] = max(sim_peak_err[aid], abs(float(data.qpos[qadr]) - float(data.ctrl[aid])))
+        _record_contacts()
+    for step in range(200):
+        for aid, _, _, _, qc, _ in act_meta:
+            data.ctrl[aid] = qc
         mujoco.mj_step(model, data)
-        if step % 25 == 0:
-            for ci in range(data.ncon):
-                c = data.contact[ci]
-                if c.dist < -0.005:
-                    b1 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, model.geom_bodyid[c.geom1]) or str(c.geom1)
-                    b2 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, model.geom_bodyid[c.geom2]) or str(c.geom2)
-                    pair = tuple(sorted((b1, b2)))
-                    sim_penetrations[pair] = max(sim_penetrations.get(pair, 0.0), float(-c.dist * 100.0))
+        for aid, _, _, qadr, qc, _ in act_meta:
+            sim_peak_err[aid] = max(sim_peak_err[aid], abs(float(data.qpos[qadr]) - qc))
+        _record_contacts()
+    for aid, _, _, qadr, qc, _ in act_meta:
+        sim_end_close_err[aid] = abs(float(data.qpos[qadr]) - qc)
 
     simultaneous_joints = []
     for aid, aname, jtype, qadr, qc, qo in act_meta:
-        err_open = abs(float(data.qpos[qadr]) - qo)
         unit = "deg" if jtype == mujoco.mjtJoint.mjJNT_HINGE else "m"
         conv = math.degrees if unit == "deg" else (lambda x: x)
-        ok = (conv(err_open) < 5.0) if unit == "deg" else (conv(err_open) < 0.015)
+        e_open = conv(sim_end_open_err[aid])
+        e_close = conv(sim_end_close_err[aid])
+        e_peak = conv(sim_peak_err[aid])
+        worst = max(e_open, e_close, e_peak)
+        ok = (worst < 5.0) if unit == "deg" else (worst < 0.015)
         simultaneous_joints.append({
             "actuator": aname,
-            "end_open_err": round(conv(err_open), 3),
+            "end_open_err": round(e_open, 3),
+            "end_close_err": round(e_close, 3),
+            "peak_transient_err": round(e_peak, 3),
             "unit": unit,
             "passed": bool(ok),
         })
@@ -401,6 +462,7 @@ def verify_mujoco_room(room_xml: Path, out_dir: Path, expected_objects: list[str
         and (max_drift_m < 0.015)
         and (max_tilt_deg < 5.0)
         and len(missing_bodies) == 0
+        and len(pose_mismatches) == 0
         and actuators_ok
         and all(j["passed"] for j in room_joints)
         and all(j["passed"] for j in simultaneous_joints)
@@ -412,6 +474,7 @@ def verify_mujoco_room(room_xml: Path, out_dir: Path, expected_objects: list[str
         "gravity_max_drift_cm": round(max_drift_m * 100.0, 3),
         "gravity_max_tilt_deg": round(max_tilt_deg, 3),
         "missing_room_objects": missing_bodies,
+        "pose_mismatches": pose_mismatches,
         "expected_actuators": int(expected_actuators),
         "actual_actuators": int(model.nu),
         "room_joints": room_joints,
@@ -460,20 +523,23 @@ def is_point_inside_bvh(pt, bvh, bb, is_closed):
             odd_votes += 1
     return odd_votes >= 2
 
-def is_moving_mesh(obj):
+def get_moving_pivot(obj):
     p = obj.parent
     while p is not None:
         if "joint_type" in p:
-            return True
+            return p
         p = p.parent
-    return False
+    return None
 
 pivots = [o for o in bpy.data.objects if "joint_type" in o and "joint_range" in o]
+rest_self_overlaps = {{}}
 
 def audit_at_frac(frac):
     for p in pivots:
         lo, hi = float(p["joint_range"][0]), float(p["joint_range"][1])
-        q = lo + frac * (hi - lo)
+        q_closed = 0.0 if (lo <= 0.0 <= hi) else lo
+        q_open = hi if abs(hi - q_closed) >= abs(lo - q_closed) else lo
+        q = q_closed + frac * (q_open - q_closed)
         if p["joint_type"] == "prismatic":
             p.location = (0.0, 0.0, q)
         else:
@@ -492,31 +558,100 @@ def audit_at_frac(frac):
         bm = bmesh.new()
         bm.from_mesh(me)
         bm.transform(eo.matrix_world)
+        bm.verts.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
         is_closed = (len(bm.edges) > 0) and all(len(e.link_faces) == 2 for e in bm.edges)
+        bm.normal_update()
         bvh = BVHTree.FromBMesh(bm)
         pts = [v.co.copy() for v in bm.verts]
+        face_ctrs = [f.calc_center_median() for f in bm.faces]
+        # Inset interior sample probes (2 mm inward along normals + face centers + centroid) for exact volume-penetration tests
+        probe_pts = []
+        v_step = max(1, len(bm.verts) // 128)
+        for vi in range(0, len(bm.verts), v_step):
+            v = bm.verts[vi]
+            probe_pts.append(v.co - v.normal * 0.002)
+        f_step = max(1, len(bm.faces) // 128)
+        for fi in range(0, len(bm.faces), f_step):
+            f = bm.faces[fi]
+            probe_pts.append(f.calc_center_median() - f.normal * 0.002)
         bb = (Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts))),
               Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts))))
-        sample_pt = pts[0]
+        sample_pt = sum(pts, Vector((0.0, 0.0, 0.0))) / max(len(pts), 1)
+        probe_pts.append(sample_pt)
         bm.free()
         eo.to_mesh_clear()
-        entries.append((obj.name, col, bb, bvh, sample_pt, is_closed, is_moving_mesh(obj)))
+        mpiv = get_moving_pivot(obj)
+        piv_pos = mpiv.matrix_world.translation.copy() if mpiv is not None else None
+        piv_axis_w = (mpiv.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized() if mpiv is not None else None
+        piv_type = str(mpiv["joint_type"]) if mpiv is not None else None
+        entries.append((obj.name, col, bb, bvh, sample_pt, is_closed, mpiv is not None, piv_pos, piv_axis_w, piv_type, face_ctrs, probe_pts))
+
+    def dist_to_axis(pt, piv_pos, piv_axis):
+        rel = pt - piv_pos
+        return (rel - piv_axis * rel.dot(piv_axis)).length
 
     hits = []
     for i in range(len(entries)):
-        n1, c1, b1, t1, p1, cl1, mv1 = entries[i]
+        n1, c1, b1, t1, p1, cl1, mv1, pv1, pa1, pt1, fc1, pr1 = entries[i]
         for j in range(i + 1, len(entries)):
-            n2, c2, b2, t2, p2, cl2, mv2 = entries[j]
+            n2, c2, b2, t2, p2, cl2, mv2, pv2, pa2, pt2, fc2, pr2 = entries[j]
             same_col = (c1 == c2)
             if not (c1.startswith("Asset_") or c2.startswith("Asset_")):
                 continue
-            if same_col and not (mv1 and mv2):
+            if same_col and (not mv1) and (not mv2):
                 continue
             if not (b1[0].x <= b2[1].x + 0.001 and b1[1].x >= b2[0].x - 0.001
                     and b1[0].y <= b2[1].y + 0.001 and b1[1].y >= b2[0].y - 0.001
                     and b1[0].z <= b2[1].z + 0.001 and b1[1].z >= b2[0].z - 0.001):
                 continue
             ov = t1.overlap(t2)
+            if same_col and (mv1 != mv2):
+                # Same-asset moving vs fixed: audit true volume penetration (catches flush drawers entering base!)
+                # while honoring full 3D hinge axis line clearance (eliminates false positives on tall flush outward doors!).
+                key = (c1, n1, n2)
+                if frac == 0.0:
+                    rest_self_overlaps[key] = set(ov)
+                    continue
+                pv = pv1 if mv1 else pv2
+                pa = pa1 if mv1 else pa2
+                pt = pt1 if mv1 else pt2
+                mv_probes, fx_t, fx_b, fx_cl = (pr1, t2, b2, cl2) if mv1 else (pr2, t1, b1, cl1)
+                fx_probes, mv_t, mv_b, mv_cl = (pr2, t1, b1, cl1) if mv1 else (pr1, t2, b2, cl2)
+                pen_count = 0
+                if fx_cl:
+                    for qpt in mv_probes:
+                        if pt == "revolute" and pv is not None and pa is not None and dist_to_axis(qpt, pv, pa) <= 0.025:
+                            continue
+                        if is_point_inside_bvh(qpt, fx_t, fx_b, fx_cl):
+                            loc, _, _, d_surf = fx_t.find_nearest(qpt)
+                            if d_surf is not None and d_surf >= 0.005:
+                                pen_count += 1
+                if pen_count == 0 and mv_cl:
+                    for qpt in fx_probes:
+                        if pt == "revolute" and pv is not None and pa is not None and dist_to_axis(qpt, pv, pa) <= 0.025:
+                            continue
+                        if is_point_inside_bvh(qpt, mv_t, mv_b, mv_cl):
+                            loc, _, _, d_surf = mv_t.find_nearest(qpt)
+                            if d_surf is not None and d_surf >= 0.005:
+                                pen_count += 1
+                if pen_count >= 1:
+                    hits.append({{"kind": "self_swept_overlap", "frac": frac, "faces": pen_count, "a": f"{{c1}}/{{n1}}", "b": f"{{c2}}/{{n2}}"}})
+                elif (not fx_cl) and (not mv_cl) and len(ov) >= 1:
+                    # Open/sheet meshes: check new non-axis surface intersections
+                    base_ov = rest_self_overlaps.get(key, set())
+                    new_ov = []
+                    for f1_idx, f2_idx in ov:
+                        if (f1_idx, f2_idx) in base_ov:
+                            continue
+                        if pt == "revolute" and pv is not None and pa is not None:
+                            c_mid = 0.5 * (fc1[f1_idx] + fc2[f2_idx])
+                            if dist_to_axis(c_mid, pv, pa) <= 0.025:
+                                continue
+                        new_ov.append((f1_idx, f2_idx))
+                    if len(new_ov) >= 1:
+                        hits.append({{"kind": "self_swept_overlap", "frac": frac, "faces": len(new_ov), "a": f"{{c1}}/{{n1}}", "b": f"{{c2}}/{{n2}}"}})
+                continue
             if len(ov) >= 1:
                 kind = "sibling_swept_overlap" if same_col else ("surface_overlap" if frac == 0.0 else "swept_overlap")
                 hits.append({{"kind": kind, "frac": frac, "faces": len(ov), "a": f"{{c1}}/{{n1}}", "b": f"{{c2}}/{{n2}}"}})
@@ -553,11 +688,45 @@ print("BVH_JSON:" + json.dumps(out))
     return {"error": "BVH_JSON not found in Blender output", "passed": False}
 
 
+def _recompute_live_fit_cm(proxy_npz: Path, obj_dir: Path, scale: float, t_room: np.ndarray, yaw_deg: float) -> tuple[float, float]:
+    """Recompute exact point-to-triangle fit of res512/mesh.obj against proxy_surface.npz at authoritative pose."""
+    import trimesh
+
+    with np.load(proxy_npz) as d:
+        pts = np.asarray(d["points_xyz"], dtype=np.float64)
+    rng = np.random.default_rng(0)
+    if len(pts) > 1000:
+        pts = pts[rng.choice(len(pts), 1000, replace=False)]
+    inv_yaw = rot_z(math.radians(-yaw_deg))
+    zup = (pts - t_room) @ inv_yaw.T / scale
+    yup = zup[:, [0, 2, 1]] * np.array([1.0, 1.0, -1.0])
+    mesh = trimesh.load(obj_dir / "res512" / "mesh.obj", force="mesh", process=False)
+    dists_cm = trimesh.proximity.closest_point(mesh, yup)[1] * scale * 100.0
+    return float(np.median(dists_cm)), float(np.percentile(dists_cm, 90))
+
+
+def _recompute_shipped_min_z(obj_dir: Path, binfo: dict, t_room: np.ndarray, yaw_deg: float) -> float:
+    """Recompute actual world min Z directly from shipped sim/meshes/*_visual.obj + exact room attachment pose."""
+    import trimesh
+
+    t_compile = np.asarray(binfo["transform"]["t"], dtype=np.float64)
+    R_yaw = rot_z(math.radians(yaw_deg))
+    attach_room = t_room - R_yaw @ t_compile
+    meshes_dir = obj_dir / "sim" / "meshes"
+    vis_files = sorted(meshes_dir.glob("*_visual.obj"))
+    if not vis_files:
+        raise FileNotFoundError(f"No compiled *_visual.obj meshes found in {meshes_dir}")
+    min_z_sim = min(float(np.asarray(trimesh.load(p, force="mesh", process=False).vertices, dtype=np.float64)[:, 2].min()) for p in vis_files)
+    return float(min_z_sim + attach_room[2])
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work-dir", type=Path, required=True)
     ap.add_argument("--object", default="", help="Verify only this object name")
     ap.add_argument("--skip-bvh", action="store_true")
+    ap.add_argument("--max-fit-cm", type=float, default=5.0,
+                    help="Max allowed median proxy-to-mesh triangle error in cm (aha3d-scene mode; default: 5.0)")
     ap.add_argument("--max-support-gap-cm", type=float, default=2.5, help="Max allowed |signed_support_gap_cm|")
     ap.add_argument("--config", type=Path, default=None)
     args = ap.parse_args()
@@ -584,27 +753,77 @@ def main():
         "skipped_gates": [],
     }
 
+    expected_room_poses: dict[str, tuple[np.ndarray, float]] = {}
     for obj in requested:
         name = obj["name"]
         obj_dir = Path(obj["dir"])
         xml_p = obj_dir / "sim" / "scene.xml"
         reg_p = obj_dir / "registration.json"
-        if not xml_p.is_file() or not reg_p.is_file():
+        spec_p = obj_dir / "joint_spec.json"
+        binfo_p = obj_dir / "sim" / "build_info.json"
+        if not xml_p.is_file() or not reg_p.is_file() or not spec_p.is_file() or not binfo_p.is_file():
             report["missing_objects"].append(name)
-            print(f"[MISSING] {name}: missing sim/scene.xml or registration.json")
+            print(f"[MISSING] {name}: missing sim/scene.xml, sim/build_info.json, joint_spec.json, or registration.json")
             continue
 
         reg = json.loads(reg_p.read_text())
-        gap_cm = float(reg.get("signed_support_gap_cm", 0.0))
-        gap_ok = abs(gap_cm) <= args.max_support_gap_cm
-        wmin = reg.get("world_bbox_min")
-        raw_floor_clearance_m = (float(wmin[2]) - z_floor) if (wmin and len(wmin) == 3) else None
-        floor_clearance_cm = round(raw_floor_clearance_m * 100.0, 3) if raw_floor_clearance_m is not None else None
-        above_floor_ok = (raw_floor_clearance_m is None) or (raw_floor_clearance_m >= -0.005 - 1e-12)
-        place_ok = bool(gap_ok and above_floor_ok)
+        spec = json.loads(spec_p.read_text())
+        binfo = json.loads(binfo_p.read_text())
+        tr_p = Path(obj["transform_json"]) if obj.get("transform_json") else (obj_dir / "transform.json")
+        tr = json.loads(tr_p.read_text()) if tr_p.is_file() else {}
+        proxy_surf_p = obj.get("proxy_surface_npz") or tr.get("proxy_surface_npz")
+
+        contract_err = None
+        mode = None
+        scale_auth = t_room_auth = yaw_auth = sup_z_auth = None
+        try:
+            mode = validate_mode_contract(manifest, scene_meta if scene_meta else None, tr, obj, reg=reg)
+            scale_auth, t_room_list, yaw_auth, sup_z_auth = check_placement_consistency(reg, spec, name, binfo=binfo)
+            t_room_auth = np.asarray(t_room_list, dtype=np.float64)
+        except Exception as exc:
+            contract_err = str(exc)
+
+        if contract_err is not None:
+            is_image_only = False
+            live_fit_cm, live_p90_cm = float("inf"), float("inf")
+            fit_ok = False
+            gap_cm = float("inf")
+            gap_ok = False
+            floor_clearance_cm = None
+            above_floor_ok = False
+            place_ok = False
+        else:
+            is_image_only = (mode == "object-image")
+            if is_image_only:
+                live_fit_cm, live_p90_cm = None, None
+                fit_ok = True
+            else:
+                live_fit_cm, live_p90_cm = _recompute_live_fit_cm(Path(proxy_surf_p), obj_dir, scale_auth, t_room_auth, yaw_auth)
+                fit_ok = live_fit_cm <= args.max_fit_cm
+
+            actual_min_z = _recompute_shipped_min_z(obj_dir, binfo, t_room_auth, yaw_auth)
+            t_comp_v = np.asarray(binfo["transform"]["t"], dtype=np.float64)
+            attach_room_v = t_room_auth - rot_z(math.radians(yaw_auth)) @ t_comp_v
+            expected_room_poses[name] = (
+                np.array([attach_room_v[0], attach_room_v[1], attach_room_v[2] - z_floor], dtype=np.float64),
+                float(yaw_auth),
+            )
+            gap_cm = (actual_min_z - sup_z_auth) * 100.0
+            gap_ok = abs(gap_cm) <= args.max_support_gap_cm
+            raw_floor_clearance_m = actual_min_z - z_floor
+            floor_clearance_cm = round(raw_floor_clearance_m * 100.0, 3)
+            above_floor_ok = raw_floor_clearance_m >= -0.005 - 1e-12
+            place_ok = bool(fit_ok and gap_ok and above_floor_ok)
+
         report["placement_checks"].append({
             "name": name,
-            "signed_support_gap_cm": round(gap_cm, 3),
+            "mode": mode,
+            "registration_mode": reg.get("registration_mode"),
+            "contract_error": contract_err,
+            "fit_skipped": bool(is_image_only),
+            "median_fit_err_cm": round(live_fit_cm, 3) if (live_fit_cm is not None and math.isfinite(live_fit_cm)) else None,
+            "p90_fit_err_cm": round(live_p90_cm, 3) if (live_p90_cm is not None and math.isfinite(live_p90_cm)) else None,
+            "signed_support_gap_cm": round(gap_cm, 3) if math.isfinite(gap_cm) else None,
             "floor_clearance_cm": floor_clearance_cm,
             "passed": place_ok,
         })
@@ -613,9 +832,15 @@ def main():
         report["physics"].append(res)
         st = "PASS" if (res["passed"] and place_ok) else "FAIL"
         fc_str = f" floor={floor_clearance_cm:+.2f}cm" if floor_clearance_cm is not None else ""
+        fit_str = (
+            "image_only(n/a)"
+            if live_fit_cm is None
+            else (f"ERR({contract_err})" if contract_err else (f"{live_fit_cm:.2f}cm" if math.isfinite(live_fit_cm) else "MISSING_PROXY"))
+        )
+        gap_str = f"{gap_cm:+.2f}cm" if math.isfinite(gap_cm) else "INVALID"
         print(
             f"[physics:{st}] {name:20s} | drift={res['gravity_max_drift_cm']:.2f}cm tilt={res['gravity_max_tilt_deg']:.2f}deg | "
-            f"gap={gap_cm:+.2f}cm{fc_str} | joints={res['joints']}"
+            f"fit={fit_str} gap={gap_str}{fc_str} | joints={res['joints']}"
         )
 
     room_xml = work / "scene_room.xml"
@@ -623,12 +848,19 @@ def main():
     exp_acts = sum(int(p.get("actuator_count", 0)) for p in report["physics"])
     if not args.object:
         if room_xml.is_file():
-            report["room_physics"] = verify_mujoco_room(room_xml, qa_dir, expected_objects=exp_names, expected_actuators=exp_acts)
+            report["room_physics"] = verify_mujoco_room(
+                room_xml,
+                qa_dir,
+                expected_objects=exp_names,
+                expected_actuators=exp_acts,
+                expected_poses=expected_room_poses,
+            )
             rp = report["room_physics"]
             sim_ok = sum(1 for j in rp["simultaneous_joints"] if j["passed"])
             print(
                 f"[room_physics:{'PASS' if rp['passed'] else 'FAIL'}] "
                 f"drift={rp['gravity_max_drift_cm']:.2f}cm "
+                f"pose_err={len(rp['pose_mismatches'])} "
                 f"ind={len(rp['room_joints'])}/{exp_acts} sim={sim_ok}/{exp_acts} "
                 f"sim_pens={len(rp['simultaneous_penetrations'])}"
             )

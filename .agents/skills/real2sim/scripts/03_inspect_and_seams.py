@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Stage 3: Metric Placement & Deterministic Part-Seam PCA Analysis for Image-to-3D-Parts Assets.
+"""Stage 3: Metric Placement / Scene Alignment & Deterministic Part-Seam PCA Analysis.
 
 For one or all objects in <work_dir>/manifest.json:
   1. Loads the generated res512 mesh & chosen K (default: auto best_k, or --k), validating --merge-groups
      as an exact disjoint partition covering all part IDs.
-  2. Converts Y-up OBJ mesh -> internal +Z-up, scales to metric `target_extent_m`, rotates by `yaw_deg`
-     around +Z, centers XY at `pos_xy`, and seats `min_z` cleanly on `support_z + 2 mm`.
+  2. Converts Y-up OBJ mesh -> internal +Z-up and places it in metric world coordinates:
+       - `object-image` mode: scales to `target_extent_m`, rotates by `yaw_deg`, centers XY at `pos_xy`,
+         and seats `min_z` cleanly on `support_z + 2 mm`.
+       - `aha3d-scene` mode: aligns the image-generated TENON mesh directly onto the AHA-3D proxy surface
+         (`proxy_surface.npz`) via 360-degree yaw search + symmetric-Chamfer Sim(3) refinement (+Z up locked),
+         snaps `min_z` to `support_z + 2 mm`, measures exact point-to-triangle distance, and writes `fit_overlay.png`.
   3. Computes deterministic part-seam geometry (`seam_report.json`) in the EXACT Y-up OBJ mesh frame
      expected by parts_to_sim.py, projecting hinge edge candidates onto actual child/seam mesh vertices
      (zero floating off-mesh AABB corners!) and reporting `pivot_to_mesh_dist_mm`.
-  4. Writes or safely refreshes `joint_spec.json` (preserving user-authored joints while updating scale,
-     parts_dir, and world_placement if link mesh names match).
+  4. Atomically writes or safely refreshes `joint_spec.json` (preserving user-authored joints while updating
+     scale, parts_dir, and world_placement if link mesh names match).
 """
 from __future__ import annotations
 
@@ -23,25 +27,186 @@ from pathlib import Path
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_SCRIPTS_DIR))
-from _common import clean_runtime_env, ensure_dir, load_runtime_config, parse_config_arg, rot_z, y_up_to_z_up
+from _common import (
+    ensure_dir,
+    load_runtime_config,
+    maybe_reexec_python,
+    parse_config_arg,
+    rot_z,
+    validate_mode_contract,
+    y_up_to_z_up,
+)
 
 
 def _maybe_reexec():
-    if os.environ.get("_REAL2SIM_IN_SIM_ENV") == "1":
-        return
     cfg = load_runtime_config(parse_config_arg())
-    target_py = Path(cfg["environments"]["sim_python"]).resolve()
-    cur_py = Path(sys.executable).resolve()
-    if cur_py != target_py and target_py.is_file():
-        env = clean_runtime_env({"_REAL2SIM_IN_SIM_ENV": "1"})
-        os.execvpe(str(target_py), [str(target_py), *sys.argv], env)
+    maybe_reexec_python(cfg["environments"]["sim_python"], "_REAL2SIM_IN_SIM_ENV")
 
 
 _maybe_reexec()
 
 import numpy as np
 import trimesh
+from PIL import Image, ImageDraw
+from scipy.optimize import minimize
 from scipy.spatial import cKDTree
+
+
+def register_mesh_to_proxy_surface(
+    mesh_zup: trimesh.Trimesh,
+    proxy_world_xyz: np.ndarray,
+    support_z: float,
+    yaw_override_deg: float | None = None,
+    max_yaw_deg: float = 20.0,
+):
+    """Align image-generated +Z-up TENON mesh onto metric AHA-3D proxy surface (+Z up locked).
+
+    When `yaw_override_deg` is None, runs a full 360-degree coarse yaw search (24 angles) followed by
+    symmetric-Chamfer Sim(3) Powell refinement. When `yaw_override_deg` is provided, restricts yaw
+    refinement to `yaw_override_deg +- max_yaw_deg`.
+    """
+    if len(proxy_world_xyz) < 16:
+        raise ValueError(f"Need >= 16 proxy surface points for alignment, got {len(proxy_world_xyz)}")
+
+    rng = np.random.default_rng(0)
+    proxy_all = proxy_world_xyz.astype(np.float64)
+    proxy_sub = proxy_all if len(proxy_all) <= 2000 else proxy_all[rng.choice(len(proxy_all), 2000, replace=False)]
+    proxy_tree = cKDTree(proxy_sub)
+
+    surf_dense, _ = trimesh.sample.sample_surface(mesh_zup, 8000, seed=0)
+    surf_dense = np.asarray(surf_dense, dtype=np.float64)
+    surf_sub = surf_dense[rng.choice(len(surf_dense), 1600, replace=False)]
+    mesh_tree = cKDTree(surf_dense)
+
+    v_lo, v_hi = mesh_zup.vertices.min(0), mesh_zup.vertices.max(0)
+    v_cen = 0.5 * (v_lo + v_hi)
+    v_ext = float((v_hi - v_lo).max())
+    z_mesh_min = float(v_lo[2])
+
+    p_lo, p_hi = proxy_all.min(0), proxy_all.max(0)
+    p_cen = 0.5 * (p_lo + p_hi)
+    p_ext = float((p_hi - p_lo).max())
+    s0 = p_ext / max(v_ext, 1e-6)
+
+    def _eval_pose(s: float, t: np.ndarray, yaw_rad: float) -> float:
+        R_fwd = rot_z(yaw_rad)
+        R_inv = R_fwd.T
+        # Proxy -> mesh normalized space
+        p_in_m = ((proxy_sub - t) @ R_inv.T) / s
+        d_p2m = mesh_tree.query(p_in_m, workers=4)[0] * s
+        # Mesh -> proxy world space
+        m_in_w = (surf_sub * s) @ R_fwd.T + t
+        d_m2p = proxy_tree.query(m_in_w, workers=4)[0]
+        k1 = max(1, int(round(0.85 * len(d_p2m))))
+        k2 = max(1, int(round(0.85 * len(d_m2p))))
+        err = 0.5 * float(np.mean(np.partition(d_p2m, k1 - 1)[:k1] ** 2)) + 0.5 * float(np.mean(np.partition(d_m2p, k2 - 1)[:k2] ** 2))
+        mesh_bottom_w = z_mesh_min * s + t[2]
+        err += 0.25 * ((mesh_bottom_w - support_z) ** 2)
+        err += 2e-4 * (math.log(max(s / s0, 1e-4)) ** 2)
+        return err
+
+    # Coarse yaw initialization
+    if yaw_override_deg is None:
+        yaw_grid = [math.radians(a) for a in range(0, 360, 15)]
+    else:
+        base_rad = math.radians(float(yaw_override_deg))
+        span_rad = math.radians(max(0.0, float(max_yaw_deg)))
+        yaw_grid = [base_rad] if span_rad <= 1e-9 else [base_rad + span_rad * frac for frac in np.linspace(-0.85, 0.85, 9)]
+
+    best_yaw = yaw_grid[0]
+    best_t0 = p_cen - (v_cen * s0) @ rot_z(best_yaw).T
+    best_val = float("inf")
+    for y_rad in yaw_grid:
+        t_try = p_cen - (v_cen * s0) @ rot_z(y_rad).T
+        t_try[2] = (support_z + 0.002) - z_mesh_min * s0
+        val = _eval_pose(s0, t_try, y_rad)
+        if val < best_val:
+            best_val, best_yaw, best_t0 = val, y_rad, t_try
+
+    if yaw_override_deg is None:
+        yaw_center = best_yaw
+        max_delta_rad = math.radians(20.0)
+        init_yaw_raw = 0.0
+    else:
+        yaw_center = math.radians(float(yaw_override_deg))
+        max_delta_rad = math.radians(max(0.0, float(max_yaw_deg)))
+        if max_delta_rad <= 1e-9:
+            init_yaw_raw = 0.0
+        else:
+            frac0 = max(-0.95, min(0.95, (best_yaw - yaw_center) / max_delta_rad))
+            init_yaw_raw = math.atanh(frac0)
+
+    def decode_params(params):
+        log_s, dx, dy, dz, yaw_raw = params
+        s = s0 * math.exp(0.45 * math.tanh(log_s / 0.45))
+        t = best_t0 + np.array([dx, dy, dz], dtype=np.float64)
+        yaw_rad = yaw_center if max_delta_rad <= 1e-9 else (yaw_center + max_delta_rad * math.tanh(yaw_raw))
+        return s, t, yaw_rad
+
+    x0 = np.array([0.0, 0.0, 0.0, 0.0, init_yaw_raw], dtype=np.float64)
+    res = minimize(lambda x: _eval_pose(*decode_params(x)), x0, method="Powell", options={"maxiter": 140, "ftol": 1e-6})
+    s_opt, t_opt, yaw_rad = decode_params(res.x)
+
+    # Support-plane bottom check & snap (+2 mm clearance above support_z)
+    raw_bottom_w = z_mesh_min * s_opt + t_opt[2]
+    signed_gap_pre_cm = float((raw_bottom_w - support_z) * 100.0)
+    snapped = False
+    if abs(raw_bottom_w - support_z) < 0.08:
+        t_opt[2] += (support_z + 0.002) - raw_bottom_w
+        snapped = True
+    final_bottom_w = z_mesh_min * s_opt + t_opt[2]
+    signed_gap_post_cm = float((final_bottom_w - support_z) * 100.0)
+
+    # Exact point-to-triangle distance metric (proxy surface -> registered TENON mesh)
+    R_fwd = rot_z(yaw_rad)
+    R_inv = R_fwd.T
+    eval_pts = proxy_all if len(proxy_all) <= 1000 else proxy_all[rng.choice(len(proxy_all), 1000, replace=False)]
+    p_in_m_eval = ((eval_pts - t_opt) @ R_inv.T) / s_opt
+    _, tri_dists, _ = trimesh.proximity.closest_point(mesh_zup, p_in_m_eval)
+    dists_m = np.asarray(tri_dists, dtype=np.float64) * s_opt
+    med_cm = float(np.median(dists_m) * 100.0)
+    p90_cm = float(np.percentile(dists_m, 90) * 100.0)
+
+    v_world = (mesh_zup.vertices * s_opt) @ R_fwd.T + t_opt
+    return {
+        "registration_mode": "aha3d_proxy_icp",
+        "scale_m_per_unit": float(s_opt),
+        "translation_room": t_opt.tolist(),
+        "yaw_deg": float(math.degrees(yaw_rad)),
+        "median_fit_err_cm": round(med_cm, 3),
+        "p90_fit_err_cm": round(p90_cm, 3),
+        "support_z": float(support_z),
+        "signed_support_gap_pre_snap_cm": round(signed_gap_pre_cm, 3),
+        "signed_support_gap_cm": round(signed_gap_post_cm, 3),
+        "support_snapped": snapped,
+        "world_bbox_min": v_world.min(0).tolist(),
+        "world_bbox_max": v_world.max(0).tolist(),
+        "world_size_m": (v_world.max(0) - v_world.min(0)).tolist(),
+    }, v_world
+
+
+def render_fit_overlay(v_world: np.ndarray, proxy_world: np.ndarray, out_path: Path, title: str, med_cm: float):
+    S = 360
+    canvas = np.full((S, S * 3, 3), 18, dtype=np.uint8)
+    both = np.concatenate([v_world, proxy_world], axis=0)
+    lo, hi = both.min(0), both.max(0)
+    cen = 0.5 * (lo + hi)
+    ext = float((hi - lo).max()) * 1.12 + 1e-6
+
+    views = [("Front X-Z", (0, 2)), ("Side Y-Z", (1, 2)), ("Top X-Y", (0, 1))]
+    for i, (_, axes) in enumerate(views):
+        for pts, col, rad in ((v_world, (75, 200, 240), 0), (proxy_world, (255, 65, 65), 1)):
+            xy = (pts[:, axes] - cen[list(axes)]) / ext + 0.5
+            u = np.clip((xy[:, 0] * (S - 1)).astype(np.int32), 0, S - 1) + i * S
+            v = np.clip(((1.0 - xy[:, 1]) * (S - 1)).astype(np.int32), 0, S - 1)
+            canvas[v, u] = col
+            if rad:
+                canvas[np.clip(v + 1, 0, S - 1), np.clip(u + 1, 0, S * 3 - 1)] = col
+    img = Image.fromarray(canvas)
+    d = ImageDraw.Draw(img)
+    for i, (lbl, _) in enumerate(views):
+        d.text((i * S + 8, 6), f"{title} | {lbl} | med={med_cm:.2f}cm (cyan=tenon, red=proxy)", fill=(245, 245, 245))
+    img.save(out_path)
 
 
 def _snap_to_mesh_verts(pt: np.ndarray, verts: np.ndarray, scale_m: float) -> tuple[list[float], float]:
@@ -234,10 +399,13 @@ def main():
     ap.add_argument("--work-dir", type=Path, required=True)
     ap.add_argument("--object", default="", help="Single object name (omit to process all objects in manifest)")
     ap.add_argument("--k", type=int, default=None, help="Override part count K (default: auto best_k)")
-    ap.add_argument("--merge-groups", default="", help="Exact disjoint partition e.g. '0+3,1,2' (single object only)")
+    ap.add_argument("--merge-groups", default="", help="Exact disjoint partition e.g. '0+3,1,2'")
     ap.add_argument("--target-extent-m", type=float, default=None,
-                    help="Override metric max-dimension scale in metres")
-    ap.add_argument("--yaw-deg", type=float, default=None, help="Override world yaw around +Z (degrees)")
+                    help="Override metric max-dimension scale in metres (object-image mode)")
+    ap.add_argument("--yaw-deg", type=float, default=None,
+                    help="Override world yaw around +Z (degrees); in aha3d-scene mode centers bounded yaw search here")
+    ap.add_argument("--max-yaw-deg", type=float, default=20.0,
+                    help="Bounded yaw refinement span around --yaw-deg in aha3d-scene mode (default: 20 deg)")
     ap.add_argument("--overwrite-spec", action="store_true", help="Overwrite existing joint_spec.json")
     ap.add_argument("--config", type=Path, default=None)
     args = ap.parse_args()
@@ -273,40 +441,64 @@ def main():
 
         mesh_yup = trimesh.load(res_dir / "mesh.obj", force="mesh", process=False)
         v_zup = y_up_to_z_up(np.asarray(mesh_yup.vertices, dtype=np.float64))
+        mesh_zup = trimesh.Trimesh(vertices=v_zup, faces=np.asarray(mesh_yup.faces), process=False)
 
-        target_ext = float(args.target_extent_m if args.target_extent_m is not None else tr.get("target_extent_m", 0.60))
-        if target_ext <= 0.0:
-            raise ValueError(f"target_extent_m for {name!r} must be positive, got {target_ext}")
         raw_sz = tr.get("support_z")
         support_z = float(default_z_floor if raw_sz is None else raw_sz)
-        pos_xy = [float(x) for x in tr.get("pos_xy", [0.0, 0.0])]
-        yaw_deg = float(args.yaw_deg if args.yaw_deg is not None else tr.get("yaw_deg", 0.0))
+        mode = validate_mode_contract(manifest, scene_meta if scene_meta else None, tr, obj)
+        proxy_surf_p = obj.get("proxy_surface_npz") or tr.get("proxy_surface_npz")
+        is_image_only = (mode == "object-image")
 
-        ext = float((v_zup.max(0) - v_zup.min(0)).max())
-        s_opt = target_ext / max(ext, 1e-6)
-        R_yaw = rot_z(math.radians(yaw_deg))
-        v_rot = (v_zup * s_opt) @ R_yaw.T
-        t_opt = np.array([
-            pos_xy[0] - 0.5 * (v_rot[:, 0].min() + v_rot[:, 0].max()),
-            pos_xy[1] - 0.5 * (v_rot[:, 1].min() + v_rot[:, 1].max()),
-            (support_z + 0.002) - v_rot[:, 2].min(),
-        ], dtype=np.float64)
-        v_world = v_rot + t_opt
+        proxy_pts = None
+        if is_image_only:
+            target_ext = float(args.target_extent_m if args.target_extent_m is not None else tr.get("target_extent_m", 0.60))
+            if target_ext <= 0.0:
+                raise ValueError(f"target_extent_m for {name!r} must be positive, got {target_ext}")
+            pos_xy = [float(x) for x in tr.get("pos_xy", [0.0, 0.0])]
+            yaw_deg = float(args.yaw_deg if args.yaw_deg is not None else tr.get("yaw_deg", 0.0))
 
-        reg = {
-            "registration_mode": "image_only",
-            "scale_m_per_unit": float(s_opt),
-            "translation_room": t_opt.tolist(),
-            "yaw_deg": yaw_deg,
-            "support_z": support_z,
-            "signed_support_gap_cm": 0.2,
-            "support_snapped": True,
-            "world_bbox_min": v_world.min(0).tolist(),
-            "world_bbox_max": v_world.max(0).tolist(),
-            "world_size_m": (v_world.max(0) - v_world.min(0)).tolist(),
-            "chosen_k": chosen_k,
-            "parts_dir": str(parts_dir.resolve()),
-        }
+            ext = float((v_zup.max(0) - v_zup.min(0)).max())
+            s_opt = target_ext / max(ext, 1e-6)
+            R_yaw = rot_z(math.radians(yaw_deg))
+            v_rot = (v_zup * s_opt) @ R_yaw.T
+            t_opt = np.array([
+                pos_xy[0] - 0.5 * (v_rot[:, 0].min() + v_rot[:, 0].max()),
+                pos_xy[1] - 0.5 * (v_rot[:, 1].min() + v_rot[:, 1].max()),
+                (support_z + 0.002) - v_rot[:, 2].min(),
+            ], dtype=np.float64)
+            v_world = v_rot + t_opt
+            reg = {
+                "registration_mode": "image_only",
+                "scale_m_per_unit": float(s_opt),
+                "translation_room": t_opt.tolist(),
+                "yaw_deg": yaw_deg,
+                "median_fit_err_cm": None,
+                "p90_fit_err_cm": None,
+                "support_z": support_z,
+                "signed_support_gap_cm": 0.2,
+                "support_snapped": True,
+                "world_bbox_min": v_world.min(0).tolist(),
+                "world_bbox_max": v_world.max(0).tolist(),
+                "world_size_m": (v_world.max(0) - v_world.min(0)).tolist(),
+            }
+        else:
+            if not proxy_surf_p or not Path(proxy_surf_p).is_file():
+                raise FileNotFoundError(
+                    f"Missing proxy_surface_npz for '{name}' (manifest mode={manifest.get('mode')!r}, "
+                    f"transform mode={tr.get('mode')!r}): {proxy_surf_p!r}"
+                )
+            with np.load(proxy_surf_p) as d:
+                proxy_pts = np.asarray(d["points_xyz"], dtype=np.float64)
+            reg, v_world = register_mesh_to_proxy_surface(
+                mesh_zup,
+                proxy_pts,
+                support_z=support_z,
+                yaw_override_deg=args.yaw_deg,
+                max_yaw_deg=args.max_yaw_deg,
+            )
+
+        reg["chosen_k"] = chosen_k
+        reg["parts_dir"] = str(parts_dir.resolve())
 
         seam_rep = analyze_part_seams(parts_dir, reg["scale_m_per_unit"])
         # Validate/update joint_spec BEFORE writing registration.json so incompatible specs fail atomically!
@@ -314,11 +506,18 @@ def main():
             name, parts_dir, reg, seam_rep, obj_dir / "joint_spec.json", overwrite=args.overwrite_spec
         )
         (obj_dir / "registration.json").write_text(json.dumps(reg, indent=2))
+        if proxy_pts is not None:
+            render_fit_overlay(v_world, proxy_pts, obj_dir / "fit_overlay.png", name, reg["median_fit_err_cm"])
         (obj_dir / "seam_report.json").write_text(json.dumps(seam_rep, indent=2))
         processed += 1
+        fit_txt = (
+            f"fit_med={reg['median_fit_err_cm']:.2f}cm (p90={reg['p90_fit_err_cm']:.2f}cm) | "
+            if reg.get("median_fit_err_cm") is not None
+            else "mode=image_only | "
+        )
         print(
             f"[seams] {name:20s}: K={chosen_k} | scale={reg['scale_m_per_unit']:.3f}m | "
-            f"yaw={yaw_deg:+.1f} deg | seams={len(seam_rep['seams'])} | "
+            f"yaw={reg['yaw_deg']:+.1f} deg | {fit_txt}seams={len(seam_rep['seams'])} | "
             f"gap={reg['signed_support_gap_cm']:+.2f}cm | spec={spec_status}"
         )
 

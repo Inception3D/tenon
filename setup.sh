@@ -18,6 +18,7 @@ FLEXGEMM=false
 OVOXEL=false
 UTONIA=false
 SIMREADY=false
+AHA3D=false
 COMPILE_CPP=false
 
 if [ "$#" -eq 0 ]; then
@@ -36,6 +37,7 @@ while [ "$#" -gt 0 ]; do
             FLEXGEMM=true
             OVOXEL=true
             COMPILE_CPP=true
+            AHA3D=true
             ;;
         --basic) BASIC=true ;;
         --flash-attn) FLASHATTN=true ;;
@@ -46,6 +48,7 @@ while [ "$#" -gt 0 ]; do
         --o-voxel) OVOXEL=true ;;
         --utonia) UTONIA=true ;;
         --simready) SIMREADY=true ;;
+        --aha3d) AHA3D=true ;;
         --compile-cpp) COMPILE_CPP=true ;;
         *)
             echo "Error: Unknown option '$1'" >&2
@@ -68,7 +71,7 @@ Run this inside an activated Python 3.10 + PyTorch 2.6.0 (CUDA 12.4) environment
 Options:
   -h, --help       Show this help message
   --all            Install all core dependencies (--basic, --flash-attn, --nvdiffrast,
-                   --nvdiffrec, --cumesh, --flexgemm, --o-voxel, --compile-cpp)
+                   --nvdiffrec, --cumesh, --flexgemm, --o-voxel, --compile-cpp, --aha3d)
   --basic          Install Python packages (scipy, scikit-learn, trimesh, transformers, utils3d, ...)
   --flash-attn     Install flash-attn==2.7.3
   --nvdiffrast     Build and install nvdiffrast (v0.4.0)
@@ -79,6 +82,7 @@ Options:
   --utonia         Clone Pointcept/Utonia (pinned commit) + install addict & spconv-cu124
                    (required only for point-cloud-conditioned generation)
   --simready       Install usd-core (required only to prepare SimReady-Warehouse from raw USD)
+  --aha3d          Clone KevinXu02/aha-3d (pinned commit) under ./aha-3d for scene-level Real2Sim
   --compile-cpp    Pre-compile agglo_cluster_custom (OpenMP C++ Ward) & inference/fast_obj_io (C)
 EOF
     exit 0
@@ -188,6 +192,44 @@ fi
 if [ "$SIMREADY" = true ]; then
     echo "=== Installing usd-core (SimReady-Warehouse benchmark prep) ==="
     pip install usd-core
+fi
+
+if [ "$AHA3D" = true ]; then
+    echo "=== Cloning AHA-3D (scene-level Real2Sim layout/shell upstream) ==="
+    AHA3D_URL="https://github.com/KevinXu02/aha-3d.git"
+    AHA3D_COMMIT="624319a2f43230bc6b29e98d96fbea7a751d8af8"
+    AHA3D_DIR="$REPO_ROOT/aha-3d"
+    if [ -L "$AHA3D_DIR" ]; then
+        echo "Error: $AHA3D_DIR is a symlink; refusing to modify symlinked checkout." >&2
+        exit 1
+    fi
+    if [ ! -e "$AHA3D_DIR/.git" ]; then
+        if [ -e "$AHA3D_DIR" ]; then
+            echo "Error: $AHA3D_DIR exists and is not a git repository." >&2
+            exit 1
+        fi
+        git clone --branch 1.0 "$AHA3D_URL" "$AHA3D_DIR"
+    else
+        ORIGIN_URL="$(git -C "$AHA3D_DIR" remote get-url origin 2>/dev/null || true)"
+        case "$ORIGIN_URL" in
+            https://github.com/KevinXu02/aha-3d|https://github.com/KevinXu02/aha-3d.git|git@github.com:KevinXu02/aha-3d|git@github.com:KevinXu02/aha-3d.git) ;;
+            *)
+                echo "Error: existing $AHA3D_DIR has unexpected origin '$ORIGIN_URL' (expected $AHA3D_URL)." >&2
+                exit 1
+                ;;
+        esac
+        STATUS_OUT="$(git -C "$AHA3D_DIR" status --porcelain)"
+        if [ -n "$STATUS_OUT" ]; then
+            echo "Error: $AHA3D_DIR has local or untracked changes; clean, commit, or stash them before running setup.sh --aha3d." >&2
+            exit 1
+        fi
+    fi
+    if ! git -C "$AHA3D_DIR" cat-file -e "${AHA3D_COMMIT}^{commit}" 2>/dev/null; then
+        git -C "$AHA3D_DIR" fetch origin 1.0
+    fi
+    git -C "$AHA3D_DIR" checkout "$AHA3D_COMMIT"
+    echo "AHA-3D ready at $AHA3D_DIR ($AHA3D_COMMIT)"
+    echo "  (For scene-level Real2Sim video/image layout reconstruction, see ./aha-3d/README.md)"
 fi
 
 echo "Setup finished successfully."

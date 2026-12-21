@@ -1,5 +1,6 @@
 {
   "tenon_repo": ".",
+  "aha3d_repo": "aha-3d",
   "environments": {
     "tenon_python": "",
     "sim_python": "",

@@ -27,8 +27,18 @@ Outputs in --out: meshes/*.obj, scene.xml (MuJoCo, floor + props + position actu
 """
 import argparse
 import json
+import re
 import time
 from pathlib import Path
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _check_safe_id(raw: str, kind: str) -> str:
+    s = str(raw).strip()
+    if s in ("", ".", "..") or ".." in s or not _SAFE_ID_RE.match(s):
+        raise ValueError(f"Unsafe {kind} {raw!r}: must match ^[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}}$ without '..'")
+    return s
 
 import coacd
 import numpy as np
@@ -216,12 +226,35 @@ def main():
                     help="keep the CoACD hulls already in --out/meshes (spec edits to joints/props/masses only)")
     a = ap.parse_args()
     spec = json.loads(a.spec.read_text())
-    name = spec.get("name", a.spec.stem)
-    (a.out / "meshes").mkdir(parents=True, exist_ok=True)
+    name = _check_safe_id(spec.get("name", a.spec.stem), "model name")
+    out_root = a.out.resolve()
+    raw_meshes_dir = a.out / "meshes"
+    if raw_meshes_dir.is_symlink():
+        raise ValueError(f"Refusing to write into symlinked meshes directory: {raw_meshes_dir}")
+    meshes_dir = raw_meshes_dir.resolve()
+    if out_root not in meshes_dir.parents:
+        raise ValueError(f"Output meshes directory escapes --out: {meshes_dir} (out={out_root})")
+    meshes_dir.mkdir(parents=True, exist_ok=True)
+
+    def _safe_out_mesh(fname: str) -> Path:
+        p = (meshes_dir / fname).resolve()
+        if meshes_dir not in p.parents:
+            raise ValueError(f"Export path escapes {meshes_dir}: {p}")
+        return p
+
     R, s = UP[spec.get("up", "y")], float(spec["scale"])
 
-    raw = {L["name"]: trimesh.load(Path(spec["parts_dir"]) / L["mesh"], force="mesh", process=False)
-           for L in spec["links"]}
+    parts_root = Path(spec["parts_dir"]).resolve()
+    raw = {}
+    for L in spec["links"]:
+        ln = _check_safe_id(L["name"], "link name")
+        L["name"] = ln
+        mp = (parts_root / L["mesh"]).resolve()
+        if parts_root not in mp.parents and mp != parts_root:
+            raise ValueError(f"Link {ln!r} mesh escapes parts_dir: {L['mesh']!r}")
+        raw[ln] = trimesh.load(mp, force="mesh", process=False)
+    for j in spec.get("joints", []):
+        j["name"] = _check_safe_id(j["name"], "joint name")
     # mesh frame -> sim frame: rotate up to +Z, scale to metres, centre in XY, stand on z = 0
     allv = np.concatenate([np.asarray(m.vertices) for m in raw.values()]) @ R.T * s
     t = -np.array([*(allv[:, :2].min(0) + allv[:, :2].max(0)) / 2, allv[:, 2].min()])
@@ -235,8 +268,8 @@ def main():
         clean, st = drop_small_components(np.asarray(m.vertices, float), np.asarray(m.faces), a.min_component_area)
         v = to_sim(clean.vertices)
         vis = f"{n}_visual.obj"
-        trimesh.Trimesh(v, clean.faces, process=False).export(a.out / "meshes" / vis)
-        old = sorted((a.out / "meshes").glob(f"{n}_col*.obj"))
+        trimesh.Trimesh(v, clean.faces, process=False).export(_safe_out_mesh(vis))
+        old = sorted(meshes_dir.glob(f"{n}_col*.obj"))
         if a.reuse_hulls and old:
             hulls = [(h.vertices, h.faces) for h in (trimesh.load(p, process=False) for p in old)]
         else:
@@ -264,7 +297,7 @@ def main():
         cols = []
         for i, (hv, hf) in enumerate(hulls):
             cols.append(f"{n}_col{i:02d}.obj")
-            trimesh.Trimesh(hv, hf, process=False).export(a.out / "meshes" / cols[-1])
+            trimesh.Trimesh(hv, hf, process=False).export(_safe_out_mesh(cols[-1]))
         com, inertia = hull_inertia(hulls, L["mass"])
         links[n] = dict(vis=vis, cols=cols, com=com, inertia=inertia, mass=L["mass"],
                         rgba=L.get("rgba", [0.7, 0.7, 0.7, 1]))

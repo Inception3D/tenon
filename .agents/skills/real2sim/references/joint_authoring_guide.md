@@ -34,4 +34,4 @@ For every adjacent pair of parts `(A, B)`, `03_inspect_and_seams.py` computes (i
 | **Static Sub-Part** | `fixed` | *(omit)* | *(omit)* | *(omit)* | Welded rigidly to parent; zero DoF overhead. |
 
 ### Right-Hand Rule Sanity Check (Mandatory)
-Never leave a door opening *inward* through the body. After compiling with `04_compile_sim.py`, `05_verify_sim.py` sweeps every non-fixed joint from `range[0]` to `range[1]` in MuJoCo and renders a 4-frame strip (`0% → 33% → 66% → 100%`). If a door swings inward instead of outward, negate `axis` (or flip `range` to `[-95, 0]`) and re-run `04_compile_sim.py --reuse-hulls` (< 2 s).
+Never leave a door opening *inward* through the body. After compiling with `04_compile_sim.py`, `05_verify_sim.py` sweeps every non-fixed joint from `q_closed` to `q_open` and back to rest in MuJoCo and renders a 4-frame strip (`0% → 33% → 66% → 100%`). If a door swings inward instead of outward, negate `axis` (or flip `range` to `[-95, 0]`) and re-run `04_compile_sim.py --reuse-hulls` (< 2 s).

@@ -30,7 +30,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "8")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import clean_runtime_env, ensure_dir, load_runtime_config, parse_config_arg, pick_best_gpu
+from _common import clean_runtime_env, ensure_dir, load_runtime_config, maybe_reexec_python, parse_config_arg, pick_best_gpu
 
 
 def _maybe_reexec():
@@ -39,16 +39,12 @@ def _maybe_reexec():
         gpu = pick_best_gpu()
         if gpu:
             os.environ["CUDA_VISIBLE_DEVICES"] = gpu
-    if os.environ.get("_REAL2SIM_IN_TENON_ENV") == "1":
-        return
     cfg = load_runtime_config(parse_config_arg())
-    target_py = Path(cfg["environments"]["tenon_python"]).resolve()
-    cur_py = Path(sys.executable).resolve()
-    if cur_py != target_py and target_py.is_file():
-        env = clean_runtime_env({"_REAL2SIM_IN_TENON_ENV": "1", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"})
-        env["CUDA_VISIBLE_DEVICES"] = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-        os.execvpe(str(target_py), [str(target_py), *sys.argv], env)
-    os.environ["_REAL2SIM_IN_TENON_ENV"] = "1"
+    maybe_reexec_python(
+        cfg["environments"]["tenon_python"],
+        "_REAL2SIM_IN_TENON_ENV",
+        {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES", "")},
+    )
 
 
 _maybe_reexec()

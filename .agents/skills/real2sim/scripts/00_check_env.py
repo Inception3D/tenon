@@ -55,6 +55,7 @@ def main():
     vae_run = Path(ck["vae_run"])
     img_part_run = Path(ck["img_part_run"])
 
+    aha_p = Path(cfg["aha3d_repo"]) if cfg.get("aha3d_repo") else (repo / "aha-3d")
     checks = [
         ("VAE config.json", True, (vae_run / "config.json").is_file(), vae_run / "config.json"),
         ("VAE decoder", True, *check_ckpt(vae_run, "decoder", ck["vae_step"], ck["vae_ema"])),
@@ -62,6 +63,7 @@ def main():
         ("Image ShapeFlow cfg", True, (img_part_run / "config.json").is_file(), img_part_run / "config.json"),
         ("Image ShapeFlow", True, *check_ckpt(img_part_run, "denoiser", ck["img_part_step"], ck["img_part_ema"])),
         ("Texture pipe (opt)", False, tex_ok, tex_src),
+        ("AHA-3D repo (opt)", False, (aha_p / "pyproject.toml").is_file(), aha_p),
     ]
 
     for label, required, exists, p in checks:

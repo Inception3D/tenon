@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import clean_runtime_env, ensure_dir, load_runtime_config, parse_config_arg
+from _common import ensure_dir, load_runtime_config, maybe_reexec_python, parse_config_arg, validate_safe_name
 
 
 def _maybe_reexec_for_pil():
@@ -34,10 +34,9 @@ def _maybe_reexec_for_pil():
         return
     cfg = load_runtime_config(parse_config_arg())
     for key in ("sim_python", "tenon_python"):
-        target_py = Path(cfg["environments"][key]).resolve()
-        if target_py != Path(sys.executable).resolve() and target_py.is_file():
-            env = clean_runtime_env({"_REAL2SIM_IN_PIL_ENV": "1"})
-            os.execvpe(str(target_py), [str(target_py), *sys.argv], env)
+        target_abs = os.path.abspath(os.path.expanduser(str(cfg["environments"][key])))
+        if os.path.isfile(target_abs) and os.path.normpath(os.path.abspath(sys.executable)) != os.path.normpath(target_abs):
+            maybe_reexec_python(target_abs, "_REAL2SIM_IN_PIL_ENV")
 
 
 _maybe_reexec_for_pil()
@@ -51,9 +50,7 @@ def _parse_xy(raw: str) -> list[float]:
 
 
 def _ingest_one(work: Path, spec: dict, base_dir: Path, default_support_z: float = 0.0) -> dict:
-    name = str(spec["name"]).strip()
-    if not name or "/" in name or "\\" in name:
-        raise ValueError(f"Invalid object name: {name!r}")
+    name = validate_safe_name(spec["name"], "object name")
     img_raw = Path(str(spec["image"])).expanduser()
     src_img = img_raw.resolve() if img_raw.is_absolute() else (base_dir / img_raw).resolve()
     if not src_img.is_file():
