@@ -194,8 +194,15 @@ tenon/
 ├── agglo_cluster_custom/            # Fast OpenMP C++ connectivity-constrained Ward clustering
 ├── data_toolkit/                    # Minimal preprocessing scripts for training datasets
 ├── reprod/                          # Paper benchmark reproduction (Tables 1–3 & Fig. 7) — see reprod/README.md
+├── .agents/skills/real2sim/         # Real2Sim agent skill (image / PCD / scene -> MuJoCo MJCF, URDF & Blender)
 └── setup.sh                         # Fresh environment installer
 ```
+
+---
+
+## 🤖 Real2Sim Agent Skill
+
+This repository ships a self-contained Agent Skill under [`.agents/skills/real2sim/`](.agents/skills/real2sim/SKILL.md) (symlinked at `.codex/skills/real2sim` for Codex CLI discovery) that connects TENON's compositional 3D part generation to **CoACD + MuJoCo (MJCF) + URDF + optional Blender/Cycles** physics simulation and automated verification. See **[`.agents/skills/real2sim/SKILL.md`](.agents/skills/real2sim/SKILL.md)** for setup and end-to-end usage.
 
 ---
 

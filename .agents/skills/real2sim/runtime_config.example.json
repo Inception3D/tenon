@@ -1,0 +1,50 @@
+{
+  "tenon_repo": ".",
+  "aha3d_repo": "",
+  "environments": {
+    "tenon_python": "",
+    "sim_python": "",
+    "prep_python": "",
+    "sam3_python": "",
+    "blender_bin": "blender"
+  },
+  "checkpoints": {
+    "img_ss_ckpt": "checkpoints/ss_flow_image_stage2/ckpts/denoiser_ema0.9999_step0050000.pt",
+    "img_part_run": "checkpoints/shape_flow_image",
+    "img_part_step": 250000,
+    "img_part_ema": "0.9999",
+    "ss_run": "checkpoints/ss_flow_pointcloud",
+    "ss_step": 40000,
+    "ss_ema": "0.9999",
+    "part_run": "checkpoints/shape_flow_pointcloud",
+    "part_step": 40000,
+    "part_ema": "0.9999",
+    "vae_run": "checkpoints/vae_512",
+    "vae_step": 100000,
+    "vae_ema": "0.9999",
+    "vae_decode_resolution": 512,
+    "utonia_ckpt": "checkpoints/pretrained/utonia.pth",
+    "texture_pipeline": "microsoft/TRELLIS.2-4B",
+    "pi3x_upstream_dir": "",
+    "pi3x_ckpt": "",
+    "sam3_ckpt": ""
+  },
+  "defaults": {
+    "ss_steps": 12,
+    "ss_cfg": 7.5,
+    "part_steps": 12,
+    "part_cfg": 7.5,
+    "remesh_decimation_target": 250000,
+    "clustering": "ward_vox26",
+    "keep_skins_vox": 6.0,
+    "smooth_iters": 16,
+    "crease_deg": 25.0,
+    "fair_iters": 14,
+    "k_min": 2,
+    "k_max": 12,
+    "coacd_threshold": 0.05,
+    "coacd_preprocess_resolution": 50,
+    "texture_resolution": 1024,
+    "texture_size": 2048
+  }
+}

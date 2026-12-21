@@ -14,8 +14,8 @@ agglo_cluster_custom/_ward_*.so
 agglo_cluster_custom/.build.lock
 inference/_fast_obj_io_*.so
 
-# External repos cloned by setup.sh
-/Utonia/
+# External repos cloned by setup.sh (matches both directory and local symlink)
+/Utonia
 
 # Checkpoints, datasets, and run outputs
 /checkpoints/
@@ -25,6 +25,9 @@ inference/_fast_obj_io_*.so
 /reprod/datasets/
 /reprod/results/
 /reprod/results_gen/
+
+# Local skill runtime configs (machine-specific paths)
+.agents/skills/*/runtime_config.json
 
 # Logs / temporary files
 *.log
