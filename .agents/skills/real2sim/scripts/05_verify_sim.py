@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Stage 6: Multi-Modal QA & Physics-in-the-Loop Verification for real2sim scenes.
+"""Stage 5: Multi-Modal QA & Physics-in-the-Loop Verification for Image-to-Sim Assets.
 
 Enforces strict pass/fail gates (exits with status 1 if any required gate fails) and writes `qa/qa_report.json`:
-  Gate 1 (Manifest & Registration Fit):
+  Gate 1 (Manifest & Support Hygiene):
     • Every requested manifest object must have compiled sim/scene.xml + registration.json
-    • Checks median point-to-triangle fit error (<= 3.5 cm) and support gap (<= 2.5 cm)
+    • Checks support gap (<= 2.5 cm)
     • Checks that objects marked `articulated: true` actually have >= 1 non-fixed actuator
   Gate 2 (Live MuJoCo Physics & Joint Rollout — via system ffmpeg, zero imageio_ffmpeg dependency):
-    • 1.0 s gravity settling: checks NaNs, per-step max drift (< 1.5 cm), and quaternion tilt (< 5.0 deg)
+    • 1.0 s (500-step) gravity settling: checks NaNs, per-step max drift (< 1.5 cm), and quaternion tilt (< 5.0 deg)
     • Per-step tracking error across BOTH open AND close sweeps (< 5.0 deg revolute, < 1.5 cm prismatic)
-    • Sweeps prefixed actuators inside unified `scene_room.xml` to catch wall/neighbor jams!
+    • Sweeps prefixed actuators inside unified `scene_room.xml` (individual + simultaneous) to catch wall/neighbor jams
     • Renders 4-frame articulation strip (`verify_joints_<obj>.jpg`) + MP4 (`verify_rollout_<obj>.mp4`)
-  Gate 3 (Blender True World-Space BVH + Closed-Solid Containment Audit):
-    • Audits all cross-collection mesh pairs in `scene_real2sim.blend` (catches both surface crossing & full containment!)
+  Gate 3 (Optional Blender True World-Space BVH + Closed-Solid Containment Audit):
+    • Audits all cross-collection & moving-sibling mesh pairs in `scene_real2sim.blend` at 0%..100% joint travel
 """
 from __future__ import annotations
 
@@ -27,21 +27,17 @@ from pathlib import Path
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_SCRIPTS_DIR))
-from _common import clean_offline_env, ensure_dir, load_runtime_config
+from _common import clean_runtime_env, ensure_dir, load_runtime_config, parse_config_arg
 
 
 def _maybe_reexec():
     if os.environ.get("_REAL2SIM_IN_SIM_ENV") == "1":
         return
-    cfg_arg = None
-    for i, a in enumerate(sys.argv):
-        if a == "--config" and i + 1 < len(sys.argv):
-            cfg_arg = sys.argv[i + 1]
-    cfg = load_runtime_config(cfg_arg)
+    cfg = load_runtime_config(parse_config_arg())
     target_py = Path(cfg["environments"]["sim_python"]).resolve()
     cur_py = Path(sys.executable).resolve()
     if cur_py != target_py and target_py.is_file():
-        env = clean_offline_env({"_REAL2SIM_IN_SIM_ENV": "1", "MUJOCO_GL": "egl"})
+        env = clean_runtime_env({"_REAL2SIM_IN_SIM_ENV": "1", "MUJOCO_GL": "egl"})
         os.execvpe(str(target_py), [str(target_py), *sys.argv], env)
 
 
@@ -113,7 +109,6 @@ def verify_mujoco_asset(name: str, xml_path: Path, out_dir: Path, expect_articul
     else:
         lookat, dist = np.array([0.0, 0.0, 0.4]), 1.4
 
-    # 1. Gravity settling stability test (1.0 s = 500 steps @ 0.002 s): track max drift AND max quaternion tilt!
     init_xpos = data.xpos.copy()
     init_xquat = data.xquat.copy()
     nan_detected = False
@@ -129,7 +124,6 @@ def verify_mujoco_asset(name: str, xml_path: Path, out_dir: Path, expect_articul
         for bid in range(1, model.nbody):
             max_tilt_deg = max(max_tilt_deg, _quat_angle_deg(init_xquat[bid], data.xquat[bid]))
 
-    # 2. Per-step open + close joint sweep
     renderer = mujoco.Renderer(model, height=480, width=640)
     video_frames, strip_frames, joint_results = [], [], []
 
@@ -154,7 +148,6 @@ def verify_mujoco_asset(name: str, xml_path: Path, out_dir: Path, expect_articul
             max_open_err, max_close_err = 0.0, 0.0
             end_open_err, end_close_err = 0.0, 0.0
 
-            # Auto-aim camera at front-3/4 of the joint motion (camera looks from -dir toward +dir in MuJoCo!)
             cam_az = -125.0
             if jtype == mujoco.mjtJoint.mjJNT_SLIDE:
                 j_ax = np.asarray(data.xaxis[jid], dtype=np.float64)
@@ -163,7 +156,6 @@ def verify_mujoco_asset(name: str, xml_path: Path, out_dir: Path, expect_articul
                 if math.hypot(open_dir[0], open_dir[1]) > 0.15:
                     cam_az = math.degrees(math.atan2(-open_dir[1], -open_dir[0])) + 34.0
             elif jtype == mujoco.mjtJoint.mjJNT_HINGE:
-                # Aim from child body's outward side relative to base
                 bid_c = int(model.jnt_bodyid[jid])
                 v_out = data.xpos[bid_c] - lookat
                 if math.hypot(v_out[0], v_out[1]) > 0.05:
@@ -199,7 +191,6 @@ def verify_mujoco_asset(name: str, xml_path: Path, out_dir: Path, expect_articul
             conv = math.degrees if unit == "deg" else (lambda x: x)
             e_open, e_close = conv(end_open_err), conv(end_close_err)
             e_peak = conv(max(max_open_err, max_close_err))
-            # Match qa_checklist.md strictly: peak & endpoint errors < 5 deg revolute, < 1.5 cm prismatic!
             worst = max(e_open, e_close, e_peak)
             ok_track = (worst < 5.0) if unit == "deg" else (worst < 0.015)
             joint_results.append({
@@ -330,7 +321,6 @@ def verify_mujoco_room(room_xml: Path, out_dir: Path, expected_objects: list[str
             "passed": bool(ok),
         })
 
-    # Simultaneous multi-joint rollout: ramp ALL actuators 0 -> 100% together and hold!
     mujoco.mj_resetData(model, data)
     for _ in range(250):
         mujoco.mj_step(model, data)
@@ -389,14 +379,13 @@ def verify_mujoco_room(room_xml: Path, out_dir: Path, expected_objects: list[str
     mujoco.mj_resetData(model, data)
     mujoco.mj_forward(model, data)
 
-    # 4-view overview render
     centers = [data.geom_xpos[g].copy() for g in range(model.ngeom) if model.geom_type[g] != mujoco.mjtGeom.mjGEOM_PLANE]
     if centers:
         c_arr = np.asarray(centers)
         lookat = 0.5 * (c_arr.min(0) + c_arr.max(0))
-        dist = max(2.2, 1.45 * float(np.linalg.norm(c_arr.max(0) - c_arr.min(0))))
+        dist = max(1.2, 1.45 * float(np.linalg.norm(c_arr.max(0) - c_arr.min(0))))
     else:
-        lookat, dist = np.array([3.5, 1.0, 0.8]), 5.5
+        lookat, dist = np.array([0.0, 0.0, 0.5]), 2.5
 
     renderer = mujoco.Renderer(model, height=480, width=640)
     tiles = [_render_frame(renderer, model, data, lookat, dist, az, el) for az, el in ((-45, -30), (45, -30), (135, -30), (0, -82))]
@@ -434,9 +423,11 @@ def verify_mujoco_room(room_xml: Path, out_dir: Path, expected_objects: list[str
 
 
 def run_world_bvh_audit(blend_path: Path, cfg: dict, expected_objects: list[str] | None = None) -> dict:
-    """True world-space BMeshed BVHTree cross-collection & swept-pose overlap + closed-solid containment audit
-    at 0% (rest), 50%, and 100% simultaneous joint travel (including architectural walls and moving-vs-moving siblings)."""
-    bl_bin = cfg["environments"]["blender_bin"]
+    """True world-space BMeshed BVHTree cross-collection & swept-pose overlap + closed-solid containment audit."""
+    bl_bin_cfg = cfg["environments"].get("blender_bin", "blender")
+    bl_bin = bl_bin_cfg if Path(bl_bin_cfg).is_file() else shutil.which(bl_bin_cfg)
+    if not bl_bin:
+        return {"skipped": True, "reason": f"Blender binary not found ({bl_bin_cfg})", "passed": True}
     exp_json = json.dumps(expected_objects or [])
     code = f"""
 import bpy, bmesh, json, sys
@@ -517,10 +508,8 @@ def audit_at_frac(frac):
         for j in range(i + 1, len(entries)):
             n2, c2, b2, t2, p2, cl2, mv2 = entries[j]
             same_col = (c1 == c2)
-            # Only audit pairs involving at least one generated Asset_* collection (do not fail on untouched AHA-3D background sub-collections)
             if not (c1.startswith("Asset_") or c2.startswith("Asset_")):
                 continue
-            # Skip fixed-vs-moving parent-child in same asset, but ALWAYS check moving-vs-moving siblings (even at rest & 5%!)
             if same_col and not (mv1 and mv2):
                 continue
             if not (b1[0].x <= b2[1].x + 0.001 and b1[1].x >= b2[0].x - 0.001
@@ -564,38 +553,11 @@ print("BVH_JSON:" + json.dumps(out))
     return {"error": "BVH_JSON not found in Blender output", "passed": False}
 
 
-def _recompute_live_fit_cm(obj_entry: dict, obj_dir: Path, reg: dict) -> tuple[float, float]:
-    """Recompute exact point-to-triangle registration fit on current res512/mesh.obj at shipped placement."""
-    import trimesh
-
-    spec_p = obj_dir / "joint_spec.json"
-    spec = json.loads(spec_p.read_text()) if spec_p.is_file() else {}
-    wp = spec.get("world_placement") or {}
-    scale = float(spec.get("scale", reg["scale_m_per_unit"]))
-    yaw_deg = float(wp.get("yaw_deg", reg["yaw_deg"]))
-    t_room = np.asarray(wp.get("translation_room", reg["translation_room"]), dtype=np.float64)
-
-    pts = np.load(obj_entry["partial_world_npz"])["points_xyz"].astype(np.float64)
-    rng = np.random.default_rng(0)
-    for count in (4000, 1000):
-        if len(pts) > count:
-            pts = pts[rng.choice(len(pts), count, replace=False)]
-    ang = math.radians(-yaw_deg)
-    c, s = math.cos(ang), math.sin(ang)
-    inv_yaw = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
-    zup = (pts - t_room) @ inv_yaw.T / scale
-    yup = zup[:, [0, 2, 1]] * np.array([1.0, 1.0, -1.0])
-    mesh = trimesh.load(obj_dir / "res512" / "mesh.obj", force="mesh", process=False)
-    dists_cm = trimesh.proximity.closest_point(mesh, yup)[1] * scale * 100.0
-    return float(np.median(dists_cm)), float(np.percentile(dists_cm, 90))
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work-dir", type=Path, required=True)
     ap.add_argument("--object", default="", help="Verify only this object name")
     ap.add_argument("--skip-bvh", action="store_true")
-    ap.add_argument("--max-fit-cm", type=float, default=3.5, help="Max allowed median partial-to-mesh triangle error (cm)")
     ap.add_argument("--max-support-gap-cm", type=float, default=2.5, help="Max allowed |signed_support_gap_cm|")
     ap.add_argument("--config", type=Path, default=None)
     args = ap.parse_args()
@@ -603,6 +565,8 @@ def main():
     cfg = load_runtime_config(args.config)
     work = args.work_dir.expanduser().resolve()
     manifest = json.loads((work / "manifest.json").read_text())
+    scene_meta = json.loads((work / "scene_meta.json").read_text()) if (work / "scene_meta.json").is_file() else {}
+    z_floor = float(scene_meta.get("z_floor", 0.0))
     qa_dir = ensure_dir(work / "qa")
 
     requested = [o for o in manifest["objects"] if (not args.object or o["name"] == args.object)]
@@ -613,7 +577,7 @@ def main():
         "work_dir": str(work),
         "requested_objects": [o["name"] for o in requested],
         "missing_objects": [],
-        "registration_checks": [],
+        "placement_checks": [],
         "physics": [],
         "room_physics": None,
         "bvh_audit": None,
@@ -631,46 +595,27 @@ def main():
             continue
 
         reg = json.loads(reg_p.read_text())
-        tr_p = Path(obj["transform_json"]) if obj.get("transform_json") else (obj_dir / "transform.json")
-        tr = json.loads(tr_p.read_text()) if tr_p.is_file() else {}
-        is_image_only = (
-            manifest.get("mode") == "object-image"
-            and tr.get("mode") == "object-image"
-            and reg.get("registration_mode") == "image_only"
-            and not obj.get("partial_world_npz")
-        )
-        if is_image_only:
-            live_fit_cm, live_p90_cm = None, None
-            fit_ok = True
-        elif obj.get("partial_world_npz") and Path(obj["partial_world_npz"]).is_file():
-            live_fit_cm, live_p90_cm = _recompute_live_fit_cm(obj, obj_dir, reg)
-            fit_ok = live_fit_cm <= args.max_fit_cm
-        else:
-            live_fit_cm, live_p90_cm = float("inf"), float("inf")
-            fit_ok = False
-        gap_ok = abs(float(reg.get("signed_support_gap_cm", 0.0))) <= args.max_support_gap_cm
-        report["registration_checks"].append({
+        gap_cm = float(reg.get("signed_support_gap_cm", 0.0))
+        gap_ok = abs(gap_cm) <= args.max_support_gap_cm
+        wmin = reg.get("world_bbox_min")
+        raw_floor_clearance_m = (float(wmin[2]) - z_floor) if (wmin and len(wmin) == 3) else None
+        floor_clearance_cm = round(raw_floor_clearance_m * 100.0, 3) if raw_floor_clearance_m is not None else None
+        above_floor_ok = (raw_floor_clearance_m is None) or (raw_floor_clearance_m >= -0.005 - 1e-12)
+        place_ok = bool(gap_ok and above_floor_ok)
+        report["placement_checks"].append({
             "name": name,
-            "registration_mode": reg.get("registration_mode", "partial_pcd_icp"),
-            "fit_skipped": bool(is_image_only),
-            "cached_fit_err_cm": round(float(reg["median_fit_err_cm"]), 3) if reg.get("median_fit_err_cm") is not None else None,
-            "median_fit_err_cm": round(live_fit_cm, 3) if (live_fit_cm is not None and math.isfinite(live_fit_cm)) else None,
-            "p90_fit_err_cm": round(live_p90_cm, 3) if (live_p90_cm is not None and math.isfinite(live_p90_cm)) else None,
-            "signed_support_gap_cm": round(float(reg.get("signed_support_gap_cm", 0.0)), 3),
-            "passed": bool(fit_ok and gap_ok),
+            "signed_support_gap_cm": round(gap_cm, 3),
+            "floor_clearance_cm": floor_clearance_cm,
+            "passed": place_ok,
         })
 
         res = verify_mujoco_asset(name, xml_p, qa_dir, expect_articulated=bool(obj.get("articulated", False)))
         report["physics"].append(res)
-        st = "PASS" if (res["passed"] and fit_ok and gap_ok) else "FAIL"
-        fit_str = (
-            "image_only(n/a)"
-            if live_fit_cm is None
-            else ("MISSING_PCD" if not math.isfinite(live_fit_cm) else f"{live_fit_cm:.3f}cm (p90={live_p90_cm:.2f}cm)")
-        )
+        st = "PASS" if (res["passed"] and place_ok) else "FAIL"
+        fc_str = f" floor={floor_clearance_cm:+.2f}cm" if floor_clearance_cm is not None else ""
         print(
             f"[physics:{st}] {name:20s} | drift={res['gravity_max_drift_cm']:.2f}cm tilt={res['gravity_max_tilt_deg']:.2f}deg | "
-            f"live_fit={fit_str} | joints={res['joints']}"
+            f"gap={gap_cm:+.2f}cm{fc_str} | joints={res['joints']}"
         )
 
     room_xml = work / "scene_room.xml"
@@ -681,46 +626,51 @@ def main():
             report["room_physics"] = verify_mujoco_room(room_xml, qa_dir, expected_objects=exp_names, expected_actuators=exp_acts)
             rp = report["room_physics"]
             sim_ok = sum(1 for j in rp["simultaneous_joints"] if j["passed"])
-            print(f"[room_physics:{'PASS' if rp['passed'] else 'FAIL'}] "
-                  f"drift={rp['gravity_max_drift_cm']:.2f}cm "
-                  f"ind={len(rp['room_joints'])}/{exp_acts} sim={sim_ok}/{exp_acts} "
-                  f"sim_pens={len(rp['simultaneous_penetrations'])}")
-            for p in rp["simultaneous_penetrations"][:10]:
-                print(f"    [sim_pen: {p['penetration_cm']} cm] {p['a']} <-> {p['b']}")
+            print(
+                f"[room_physics:{'PASS' if rp['passed'] else 'FAIL'}] "
+                f"drift={rp['gravity_max_drift_cm']:.2f}cm "
+                f"ind={len(rp['room_joints'])}/{exp_acts} sim={sim_ok}/{exp_acts} "
+                f"sim_pens={len(rp['simultaneous_penetrations'])}"
+            )
         else:
-            report["room_physics"] = {"passed": False, "error": "scene_room.xml missing"}
+            report["room_physics"] = {"error": "Missing scene_room.xml", "passed": False}
+            print("[room_physics:FAIL] Missing scene_room.xml")
 
     blend_p = work / "scene_real2sim.blend"
-    bl_bin_cfg = cfg["environments"].get("blender_bin", "blender")
-    bl_available = bool(Path(bl_bin_cfg).is_file() or shutil.which(bl_bin_cfg))
-    if args.skip_bvh or not bl_available:
+    bl_cfg = cfg["environments"].get("blender_bin", "blender")
+    bl_available = bool(Path(bl_cfg).is_file() or shutil.which(bl_cfg))
+    if not args.skip_bvh and not args.object:
+        if blend_p.is_file() and bl_available:
+            report["bvh_audit"] = run_world_bvh_audit(blend_p, cfg, expected_objects=exp_names)
+            ba = report["bvh_audit"]
+            print(
+                f"[bvh:{'PASS' if ba['passed'] else 'FAIL'}] audited={ba.get('meshes_audited')} "
+                f"rest_overlaps={ba.get('cross_collection_overlaps')} swept_overlaps={ba.get('swept_overlaps')} "
+                f"missing_cols={ba.get('missing_collections')}"
+            )
+        elif not bl_available:
+            report["skipped_gates"].append("bvh_audit(blender_not_installed)")
+            print(f"[bvh:SKIP] Blender binary not installed ({bl_cfg}); skipping optional BVH audit.")
+        else:
+            report["skipped_gates"].append("bvh_audit(no_scene_real2sim_blend)")
+            print("[bvh:SKIP] scene_real2sim.blend not present (compiled with --skip-blender).")
+    elif args.skip_bvh:
         report["skipped_gates"].append("bvh_audit")
-        if not bl_available and not args.skip_bvh:
-            print(f"[bvh:SKIP] Blender binary not found ({bl_bin_cfg}); skipping world-space BVH audit.")
-    elif blend_p.is_file():
-        bvh = run_world_bvh_audit(blend_p, cfg, expected_objects=exp_names)
-        report["bvh_audit"] = bvh
-        print(f"[bvh:{'PASS' if bvh.get('passed') else 'FAIL'}] {bvh.get('meshes_audited')} meshes -> "
-              f"rest={bvh.get('cross_collection_overlaps')} swept={bvh.get('swept_overlaps')} (missing={bvh.get('missing_collections')})")
-        for h in bvh.get("hits", [])[:15]:
-            print(f"    [{h['kind']} @{h.get('frac',0)}: {h['faces']} faces] {h['a']} <-> {h['b']}")
-    else:
-        report["bvh_audit"] = {"passed": False, "error": "scene_real2sim.blend missing (pass --skip-bvh if intentionally omitted)"}
 
-    bvh_skipped = "bvh_audit" in report["skipped_gates"]
-    all_ok = (
+    all_pass = (
         len(report["missing_objects"]) == 0
         and len(report["physics"]) == len(requested)
-        and all(r["passed"] for r in report["registration_checks"])
-        and all(r["passed"] for r in report["physics"])
+        and all(p["passed"] for p in report["placement_checks"])
+        and all(p["passed"] for p in report["physics"])
         and (report["room_physics"] is None or report["room_physics"]["passed"])
-        and (bvh_skipped or (report["bvh_audit"] is not None and report["bvh_audit"].get("passed", False)))
+        and (report["bvh_audit"] is None or report["bvh_audit"]["passed"])
     )
-    report["all_passed"] = bool(all_ok)
+    report["all_passed"] = bool(all_pass)
     rep_name = f"qa_report_{args.object}.json" if args.object else "qa_report.json"
-    (qa_dir / rep_name).write_text(json.dumps(report, indent=2))
-    print(f"\n[qa] Overall: {'ALL GATES PASSED' if all_ok else 'FAILED — NEEDS POLISH'} -> {qa_dir / rep_name}")
-    sys.exit(0 if all_ok else 1)
+    out_rep = qa_dir / rep_name
+    out_rep.write_text(json.dumps(report, indent=2))
+    print(f"\n[qa] Overall: {'ALL GATES PASSED' if all_pass else 'FAILED — NEEDS POLISH'} -> {out_rep}")
+    sys.exit(0 if all_pass else 1)
 
 
 if __name__ == "__main__":

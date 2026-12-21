@@ -151,7 +151,7 @@ def write_mjcf(path, name, links, joints, spec, props):
   </asset>
   <worldbody>
     <light name="key" pos="-0.63 -2.14 1.43" dir="0.25 0.85 -0.45" directional="true" castshadow="true" diffuse="0.6 0.6 0.6"/>
-    <geom name="floor" type="plane" size="4 4 0.1" material="floor"/>
+    <geom name="floor" type="plane" pos="0 0 -0.002" size="4 4 0.1" material="floor"/>
 {chr(10).join(body_xml(base, 4))}
 {chr(10).join(line for n in loose for line in body_xml(n, 4))}
 {chr(10).join(prop_xml)}

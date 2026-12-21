@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Stage 5: Compile per-object MuJoCo MJCF + URDF (via bundled parts_to_sim.py),
-assemble a unified multi-object MuJoCo `scene_room.xml`, and assemble `scene_real2sim.blend`
+"""Stage 4: Compile per-object MuJoCo MJCF + URDF (via bundled parts_to_sim.py),
+assemble unified MuJoCo `scene_room.xml`, and optionally assemble `scene_real2sim.blend`
 with exact rigid-body attachment math (`translation_room - R_yaw @ build_info.transform.t`),
 optional PBR textured GLB parts, and articulated Blender pivot empties.
 
@@ -13,27 +13,24 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_SCRIPTS_DIR))
-from _common import clean_offline_env, ensure_dir, load_runtime_config, pick_best_gpu, rot_z
+from _common import clean_runtime_env, ensure_dir, load_runtime_config, parse_config_arg, pick_best_gpu, rot_z
 
 
 def _maybe_reexec():
     if os.environ.get("_REAL2SIM_IN_SIM_ENV") == "1":
         return
-    cfg_arg = None
-    for i, a in enumerate(sys.argv):
-        if a == "--config" and i + 1 < len(sys.argv):
-            cfg_arg = sys.argv[i + 1]
-    cfg = load_runtime_config(cfg_arg)
+    cfg = load_runtime_config(parse_config_arg())
     target_py = Path(cfg["environments"]["sim_python"]).resolve()
     cur_py = Path(sys.executable).resolve()
     if cur_py != target_py and target_py.is_file():
-        env = clean_offline_env({"_REAL2SIM_IN_SIM_ENV": "1", "MUJOCO_GL": "egl"})
+        env = clean_runtime_env({"_REAL2SIM_IN_SIM_ENV": "1", "MUJOCO_GL": "egl"})
         os.execvpe(str(target_py), [str(target_py), *sys.argv], env)
 
 
@@ -113,10 +110,10 @@ def _hull_fingerprint(spec: dict, coacd_threshold: float, coacd_res: int) -> str
     return h.hexdigest()
 
 
-def compile_single_object(obj_dir: Path, cfg: dict, reuse_hulls: bool, coacd_threshold: float, coacd_res: int):
+def compile_single_object(obj_dir: Path, reuse_hulls: bool, coacd_threshold: float, coacd_res: int):
     spec_p = obj_dir / "joint_spec.json"
     if not spec_p.is_file():
-        raise FileNotFoundError(f"Missing {spec_p} (run Stage 4 first)")
+        raise FileNotFoundError(f"Missing {spec_p} (run Stage 3 first)")
     spec = json.loads(spec_p.read_text())
     _validate_joint_spec(spec, spec_p)
     sim_dir = ensure_dir(obj_dir / "sim")
@@ -229,7 +226,7 @@ def assemble_mujoco_room(work: Path, compiled_objs: list[dict], room_shell_json:
     return out_xml
 
 
-def _slice_textured_glbs_for_links(obj_dir: Path, sim_dir: Path, spec: dict, repo: Path) -> tuple[dict[str, str], dict | None]:
+def _slice_textured_glbs_for_links(obj_dir: Path, sim_dir: Path, spec: dict) -> tuple[dict[str, str], dict | None]:
     """Slice res512/textured.glb onto the exact final link meshes in spec['links'] (handles merged & trimmed parts!)."""
     res_dir = obj_dir / "res512"
     tex_glb = res_dir / "textured.glb"
@@ -316,15 +313,12 @@ def assemble_blender_scene(
     room_shell_py: Path | None,
     base_blend: Path | None = None,
 ):
-    """Assemble registered multi-part objects (+ textured GLBs if present + kinematic Pivot empties) into scene_real2sim.blend."""
-    import shutil
-
+    """Assemble multi-part objects (+ textured GLBs if present + kinematic Pivot empties) into scene_real2sim.blend."""
     bl_bin_cfg = cfg["environments"].get("blender_bin", "blender")
     bl_bin = bl_bin_cfg if Path(bl_bin_cfg).is_file() else shutil.which(bl_bin_cfg)
     if not bl_bin:
         print(f"[warn] Blender binary not found ({bl_bin_cfg}); skipping scene_real2sim.blend assembly.", flush=True)
         return None
-    repo = Path(cfg["tenon_repo"]).resolve()
     meta = json.loads((work / "scene_meta.json").read_text()) if (work / "scene_meta.json").is_file() else {}
     yaw_deg = float(meta.get("room_yaw_deg", 0.0))
     out_blend = work / "scene_real2sim.blend"
@@ -343,7 +337,7 @@ def assemble_blender_scene(
         chosen_k = int(reg.get("chosen_k", len(spec["links"])))
         tex_parts_dir = obj_dir / "res512" / f"textured_parts_k{chosen_k:02d}"
         use_tex_glbs = tex_parts_dir.is_dir() and all((tex_parts_dir / Path(L["mesh"]).with_suffix(".glb").name).is_file() for L in spec["links"])
-        link_glbs, tex_norm = _slice_textured_glbs_for_links(obj_dir, sim_dir, spec, repo)
+        link_glbs, tex_norm = _slice_textured_glbs_for_links(obj_dir, sim_dir, spec)
 
         payload["objects"].append({
             "name": item["name"],
@@ -446,9 +440,6 @@ for obj_spec in payload["objects"]:
     asset_root.location = tuple(obj_spec["attach_room"])
     asset_root.rotation_euler = (0.0, 0.0, math.radians(obj_spec["yaw_deg"]))
 
-    # Build kinematic pivot empties using a 2-empty rig (static PivotFrame -> constrained Pivot)
-    # so LOCAL-space LIMIT_LOCATION / LIMIT_ROTATION keeps rest pose at exact (0, 0, 0) without clamping!
-    joint_by_child = {j["child"]: j for j in obj_spec.get("joints_sim", [])}
     pivot_objs = {}
     pivot_frame_mats = {}
     for j in obj_spec.get("joints_sim", []):
@@ -508,7 +499,6 @@ for obj_spec in payload["objects"]:
 
         before = set(bpy.data.objects)
         if glb_p and os.path.isfile(glb_p):
-            # Import PBR textured GLB and align rigidly into exact sim visual frame (0.0 mm drift, zero aspect stretch!)
             bpy.ops.import_scene.gltf(filepath=glb_p)
             imported = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
             for o in list(bpy.data.objects):
@@ -529,7 +519,6 @@ for obj_spec in payload["objects"]:
                 o.data.transform(o.matrix_world)
                 o.matrix_world = Matrix.Identity(4)
                 if tex_norm is not None and len(o.data.vertices) > 0:
-                    # Exact rigid inverse of TRELLIS.2 texture normalization + parts_to_sim scale/translation!
                     n_s = float(tex_norm["norm_scale"])
                     c_z = Vector(tex_norm["center_zup"])
                     for v in o.data.vertices:
@@ -574,7 +563,6 @@ for obj_spec in payload["objects"]:
             o.name = f"{obj_spec['name']}_{lname}"
             link_to_collection(o, col)
             if parent_node in pivot_frame_mats:
-                # Express mesh vertices in PivotFrame's local frame (Pivot sits at identity inside PivotFrame!)
                 M_piv_inv = pivot_frame_mats[parent_node].inverted()
                 o.data.transform(M_piv_inv @ o.matrix_world)
                 o.matrix_world = Matrix.Identity(4)
@@ -601,7 +589,7 @@ print(f"Saved Blender scene -> {payload['out_blend']} ({len(bpy.data.objects)} o
     bl_script = work / "_assemble_blender_tmp.py"
     bl_script.write_text(bl_code)
     gpu = pick_best_gpu()
-    env = clean_offline_env({"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": gpu} if gpu else None)
+    env = clean_runtime_env({"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": gpu} if gpu else None)
     subprocess.run([bl_bin, "-b", "--python-exit-code", "1", "--python", str(bl_script), "--", str(payload_p)], env=env, check=True)
     if not out_blend.is_file():
         raise RuntimeError(f"Blender finished without writing {out_blend}")
@@ -617,7 +605,7 @@ def main():
     ap.add_argument("--coacd-preprocess-resolution", type=int, default=None)
     ap.add_argument("--room-shell-json", type=Path, default=None, help="Optional static wall boxes for MuJoCo scene_room.xml")
     ap.add_argument("--room-shell-py", type=Path, default=None, help="Optional procedural Blender room-shell script for scene_real2sim.blend")
-    ap.add_argument("--base-blend", type=Path, default=None, help="Optional AHA-3D shell .blend (preserving textured room/lights/props) for scene_real2sim.blend")
+    ap.add_argument("--base-blend", type=Path, default=None, help="Optional base room .blend to insert articulated PBR assets into")
     ap.add_argument("--skip-blender", action="store_true")
     ap.add_argument("--config", type=Path, default=None)
     args = ap.parse_args()
@@ -628,7 +616,6 @@ def main():
     work = args.work_dir.expanduser().resolve()
     manifest = json.loads((work / "manifest.json").read_text())
 
-    # 1. Compile target object(s)
     compiled_count = 0
     for obj in manifest["objects"]:
         name = obj["name"]
@@ -638,13 +625,12 @@ def main():
         if not (obj_dir / "joint_spec.json").is_file():
             print(f"[skip] {name}: no joint_spec.json")
             continue
-        compile_single_object(obj_dir, cfg, args.reuse_hulls, coacd_thr, coacd_res)
+        compile_single_object(obj_dir, args.reuse_hulls, coacd_thr, coacd_res)
         compiled_count += 1
 
     if compiled_count == 0:
-        raise RuntimeError("No objects compiled — check --object name and Stage 4 joint_spec.json files.")
+        raise RuntimeError("No objects compiled — check --object name and Stage 3 joint_spec.json files.")
 
-    # 2. Always assemble shared room outputs from ALL compiled objects in manifest (never clobber full room with 1 subset!)
     all_compiled = []
     for obj in manifest["objects"]:
         obj_dir = Path(obj["dir"])
@@ -652,7 +638,6 @@ def main():
         if (sim_dir / "scene.xml").is_file() and (sim_dir / "build_info.json").is_file():
             all_compiled.append({"name": obj["name"], "dir": str(obj_dir), "sim_dir": str(sim_dir)})
 
-    # Persist room shell args so targeted --object rebuilds keep perimeter walls automatically!
     state_p = work / "_compile_state.json"
     prev_state = json.loads(state_p.read_text()) if state_p.is_file() else {}
     shell_json = args.room_shell_json or (Path(prev_state["room_shell_json"]) if prev_state.get("room_shell_json") else None)

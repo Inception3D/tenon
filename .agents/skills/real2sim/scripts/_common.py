@@ -1,4 +1,4 @@
-"""Shared utilities for the TENON real2sim skill CLI scripts.
+"""Shared utilities for the TENON image-to-sim (real2sim) skill CLI scripts.
 
 Pure stdlib + numpy where possible so any Python interpreter can import this cleanly.
 """
@@ -46,7 +46,6 @@ def is_hf_repo_id(val: str, repo_root: Path | None = None) -> bool:
         return False
     if len(parts) == 2:
         return True
-    # Subpath inside a HF repo (e.g. 'microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16')
     return parts[2] in ("ckpts", "checkpoints", "models")
 
 
@@ -63,6 +62,17 @@ def resolve_path_or_hf(val: str, repo_root: Path) -> str:
     if is_hf_repo_id(val, repo_root=repo_root):
         return val
     return str(cand)
+
+
+def parse_config_arg(argv: list[str] | None = None) -> str | None:
+    """Extract `--config PATH` or `--config=PATH` from argv before full argparse / re-exec."""
+    args = sys.argv[1:] if argv is None else argv
+    for i, a in enumerate(args):
+        if a == "--config" and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith("--config="):
+            return a.split("=", 1)[1]
+    return None
 
 
 def load_runtime_config(config_path: str | Path | None = None) -> dict[str, Any]:
@@ -88,39 +98,24 @@ def load_runtime_config(config_path: str | Path | None = None) -> dict[str, Any]
 
     cfg = json.loads(path.read_text())
 
-    # Resolve repository root (supports both new `tenon_repo` and legacy `trellis2_repo` keys)
-    raw_repo = cfg.get("tenon_repo") or cfg.get("trellis2_repo") or "."
+    raw_repo = cfg.get("tenon_repo") or "."
     repo_p = Path(raw_repo).expanduser()
     repo_root = repo_p.resolve() if repo_p.is_absolute() else (REPO_GUESS / repo_p).resolve()
     cfg["tenon_repo"] = str(repo_root)
-    cfg["trellis2_repo"] = str(repo_root)  # backward-compatible alias
 
-    if cfg.get("aha3d_repo"):
-        cfg["aha3d_repo"] = _resolve_repo_path(cfg["aha3d_repo"], repo_root)
-
-    # Normalize environment paths (blank means "use current Python interpreter")
     envs = cfg.setdefault("environments", {})
-    tenon_py = envs.get("tenon_python") or envs.get("trellis_python") or sys.executable
+    tenon_py = envs.get("tenon_python") or sys.executable
     sim_py = envs.get("sim_python") or sys.executable
     envs["tenon_python"] = str(Path(tenon_py).expanduser())
-    envs["trellis_python"] = envs["tenon_python"]
     envs["sim_python"] = str(Path(sim_py).expanduser())
-    for opt_k in ("prep_python", "sam3_python"):
-        if envs.get(opt_k):
-            envs[opt_k] = str(Path(envs[opt_k]).expanduser())
     envs.setdefault("blender_bin", "blender")
 
-    # Resolve checkpoint paths relative to tenon_repo while preserving HF IDs
     ck = cfg.setdefault("checkpoints", {})
-    for k in ("img_ss_ckpt", "img_part_run", "ss_run", "part_run", "vae_run", "utonia_ckpt"):
+    for k in ("img_ss_ckpt", "img_part_run", "vae_run"):
         if ck.get(k):
             ck[k] = _resolve_repo_path(ck[k], repo_root)
-    for k in ("pi3x_upstream_dir", "pi3x_ckpt", "sam3_ckpt"):
-        if ck.get(k):
-            ck[k] = _resolve_repo_path(ck[k], repo_root)
-    tex_val = ck.get("texture_pipeline") or ck.get("texture_pipeline_dir") or "microsoft/TRELLIS.2-4B"
+    tex_val = ck.get("texture_pipeline") or "microsoft/TRELLIS.2-4B"
     ck["texture_pipeline"] = resolve_path_or_hf(str(tex_val), repo_root)
-    ck["texture_pipeline_dir"] = ck["texture_pipeline"]
 
     return cfg
 
@@ -157,10 +152,6 @@ def clean_runtime_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     if extra:
         env.update(extra)
     return env
-
-
-# Backward-compatible alias
-clean_offline_env = clean_runtime_env
 
 
 def z_up_to_y_up(pts):

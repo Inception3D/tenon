@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Stage 3 (Image Mode): Stage-batched Single-Image -> Completed 512^3 Mesh + Semantic Parts (+ optional 2048px PBR Texture).
+"""Stage 2: Stage-batched Single-Image -> Completed 512^3 Mesh + Semantic Parts (+ optional 2048px PBR Texture).
 
 Uses TENON's released single-image checkpoints (loading each heavy model ONCE across all objects in manifest.json):
-  Stage 3a: checkpoints/ss_flow_image_stage2 (step 50k EMA) -> 32^3 active voxels via Trellis2ImageTo3DPipeline
-  Stage 3b: checkpoints/shape_flow_image     (step 250k EMA) -> 32-ch co-latent SLat features conditioned on DINOv3-L
-  Stage 3c: checkpoints/vae_512              (step 100k EMA) -> 512^3 dual-grid mesh + 512-ch voxel part embeddings ->
+  Stage 2a: checkpoints/ss_flow_image_stage2 (step 50k EMA) -> 32^3 active voxels via Trellis2ImageTo3DPipeline
+  Stage 2b: checkpoints/shape_flow_image     (step 250k EMA) -> 32-ch co-latent SLat features conditioned on DINOv3-L
+  Stage 2c: checkpoints/vae_512              (step 100k EMA) -> 512^3 dual-grid mesh + 512-ch voxel part embeddings ->
             CuMesh remesh (250k faces) -> 26-neighbor voxel-lattice Ward (K=2..12) + 3-NN majority vote ->
             skin-preserving fragment cleanup -> crease-preserving dihedral Potts smoothing ->
             1D tangential seam fairing -> select_parts_k (top-3 Ks) & numbered preview sheet!
-  Stage 3d (optional --texture): Trellis2TexturingPipeline (microsoft/TRELLIS.2-4B) -> PBR textured.glb & parts!
+  Stage 2d (optional --texture): Trellis2TexturingPipeline (microsoft/TRELLIS.2-4B) -> PBR textured.glb & parts!
 
 Auto-dispatches into runtime_config.json's `tenon_python` if configured.
 """
@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import gc
-import importlib.util
 import json
 import os
 import sys
@@ -26,10 +25,12 @@ from pathlib import Path
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("OMP_NUM_THREADS", "8")
 os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+os.environ.setdefault("MKL_NUM_THREADS", "8")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "8")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import clean_runtime_env, ensure_dir, load_runtime_config, pick_best_gpu
+from _common import clean_runtime_env, ensure_dir, load_runtime_config, parse_config_arg, pick_best_gpu
 
 
 def _maybe_reexec():
@@ -40,11 +41,7 @@ def _maybe_reexec():
             os.environ["CUDA_VISIBLE_DEVICES"] = gpu
     if os.environ.get("_REAL2SIM_IN_TENON_ENV") == "1":
         return
-    cfg_arg = None
-    for i, a in enumerate(sys.argv):
-        if a == "--config" and i + 1 < len(sys.argv):
-            cfg_arg = sys.argv[i + 1]
-    cfg = load_runtime_config(cfg_arg)
+    cfg = load_runtime_config(parse_config_arg())
     target_py = Path(cfg["environments"]["tenon_python"]).resolve()
     cur_py = Path(sys.executable).resolve()
     if cur_py != target_py and target_py.is_file():
@@ -56,15 +53,301 @@ def _maybe_reexec():
 
 _maybe_reexec()
 
-from _part_utils import clean_face_labels_keep_skins, smooth_labels_crease_aware
+import numpy as np
+import torch
+import trimesh
+from PIL import Image, ImageDraw
+from scipy.spatial import cKDTree
+
+from _part_utils import (
+    atomic_export_glb,
+    clean_face_labels_keep_skins,
+    fair_boundary_seams,
+    load_single_mesh,
+    make_textured_part,
+    map_textured_face_labels,
+    normalize_like_texture_pipeline,
+    render_mesh_nvdiffrast,
+    smooth_labels_crease_aware,
+)
 
 
-def _import_stage3_helpers():
-    os.environ["_REAL2SIM_IN_TENON_ENV"] = "1"
-    spec = importlib.util.spec_from_file_location("_tenon_s3", str(SCRIPT_DIR / "03_tenon_pc2parts.py"))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+def _ckpt_file(run_dir: Path, prefix: str, step: int, ema: str | None) -> Path:
+    mid = f"_ema{ema}" if ema else ""
+    p = run_dir / "ckpts" / f"{prefix}{mid}_step{step:07d}.pt"
+    if not p.is_file():
+        raise FileNotFoundError(f"Missing checkpoint: {p}")
+    return p
+
+
+def _abs_model_args(args: dict, repo_root: Path) -> dict:
+    out = dict(args)
+    if "checkpoint_path" in out and isinstance(out["checkpoint_path"], str):
+        p = Path(out["checkpoint_path"])
+        out["checkpoint_path"] = str(p if p.is_absolute() else (repo_root / p).resolve())
+    return out
+
+
+def _amp_ctx(run_cfg: dict):
+    targs = run_cfg.get("trainer", {}).get("args", {})
+    if targs.get("mix_precision_mode") != "amp":
+        return torch.autocast(device_type="cuda", enabled=False)
+    dt = {"float16": torch.float16, "fp16": torch.float16, "bfloat16": torch.bfloat16, "bf16": torch.bfloat16}[
+        str(targs.get("mix_precision_dtype", "bfloat16"))
+    ]
+    return torch.autocast(device_type="cuda", dtype=dt)
+
+
+def _render_voxel_preview(centers_xyz: np.ndarray, size: int = 256) -> Image.Image:
+    """Orthographic 3-view (Front X-Z / Side Y-Z / Top X-Y) preview of 32^3 predicted active voxels."""
+    canvas = np.full((size, size * 3, 3), 20, dtype=np.uint8)
+    views = (((0, 2), (70, 220, 255)), ((1, 2), (255, 130, 200)), ((0, 1), (255, 220, 80)))
+    for i, (axes, col) in enumerate(views):
+        xy = np.clip(centers_xyz[:, axes] + 0.5, 0.0, 1.0)
+        u = np.clip((xy[:, 0] * (size - 1)).astype(np.int32), 0, size - 1) + i * size
+        v = np.clip(((1.0 - xy[:, 1]) * (size - 1)).astype(np.int32), 0, size - 1)
+        for du, dv in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            canvas[np.clip(v + dv, 0, size - 1), np.clip(u + du, i * size, (i + 1) * size - 1)] = col
+    return Image.fromarray(canvas)
+
+
+def _export_part_objs_and_exploded(
+    mesh_yup: trimesh.Trimesh,
+    labels: np.ndarray,
+    out_dir: Path,
+    explosion: float = 0.22,
+    fair_iters: int = 14,
+):
+    """Export area-ranked individual part OBJs (part_000 = largest) with tangentially faired seams + exploded GLB."""
+    from inference.readout import part_id_to_rgba
+
+    ensure_dir(out_dir)
+    for stale in out_dir.glob("part_*.obj"):
+        stale.unlink()
+
+    V_raw = np.asarray(mesh_yup.vertices, dtype=np.float32)
+    F = np.asarray(mesh_yup.faces, dtype=np.int64)
+    area = mesh_yup.area_faces
+    order = np.argsort(-np.bincount(labels, weights=area))
+    rank = np.empty_like(order)
+    rank[order] = np.arange(len(order))
+    ranked = rank[labels].astype(np.int32)
+    V = fair_boundary_seams(V_raw, F, ranked, iters=fair_iters) if fair_iters > 0 else V_raw
+
+    palette = part_id_to_rgba(np.arange(len(order)))  # (K, 4) uint8
+    center = 0.5 * (V.min(0) + V.max(0))
+    extent = float(np.ptp(V, 0).max())
+    exploded_scene = trimesh.Scene()
+    parts_meta = []
+
+    for pid in range(len(order)):
+        f_idx = np.flatnonzero(ranked == pid)
+        if len(f_idx) == 0:
+            continue
+        sub_f = F[f_idx]
+        uniq_v, inv = np.unique(sub_f.reshape(-1), return_inverse=True)
+        sub_v = V[uniq_v]
+        sub_f_local = inv.reshape(-1, 3)
+        sub_m = trimesh.Trimesh(vertices=sub_v, faces=sub_f_local, process=False)
+        obj_path = out_dir / f"part_{pid:03d}.obj"
+        sub_m.export(obj_path)
+
+        rgba = palette[pid].tolist()
+        col_m = trimesh.Trimesh(vertices=sub_v, faces=sub_f_local, process=False)
+        col_m.visual.face_colors = np.tile(palette[pid], (len(sub_f_local), 1))
+        cen = sub_v.mean(0)
+        d = cen - center
+        dn = float(np.linalg.norm(d))
+        offset = (d / dn if dn > 1e-6 * extent else np.array([0.0, 1.0, 0.0])) * explosion * extent
+        T = np.eye(4)
+        T[:3, 3] = offset
+        exploded_scene.add_geometry(col_m, node_name=f"part_{pid:03d}", geom_name=f"part_{pid:03d}", transform=T)
+
+        parts_meta.append({
+            "part_id": pid,
+            "mesh": obj_path.name,
+            "faces": int(len(sub_f_local)),
+            "area_frac": round(float(area[f_idx].sum() / max(area.sum(), 1e-12)), 4),
+            "bbox_yup_min": sub_v.min(0).tolist(),
+            "bbox_yup_max": sub_v.max(0).tolist(),
+            "centroid_yup": cen.tolist(),
+            "rgba_u8": rgba,
+        })
+
+    exploded_scene.export(out_dir / "exploded.glb", file_type="glb")
+    (out_dir / "parts_meta.json").write_text(json.dumps({"k": len(parts_meta), "parts": parts_meta}, indent=2))
+    return ranked, parts_meta, palette
+
+
+def _render_k_candidates_sheet(
+    mesh_yup: trimesh.Trimesh,
+    res_dir: Path,
+    candidates: list[int],
+    best_k: int,
+    name: str,
+) -> Path:
+    """Render a 2-view assembled + exploded contact sheet with numbered color legend for candidate Ks."""
+    from inference.readout import part_id_to_rgba
+
+    V = np.asarray(mesh_yup.vertices, dtype=np.float32)
+    F = np.asarray(mesh_yup.faces, dtype=np.int64)
+    area = mesh_yup.area_faces
+    S = 380
+    rows = []
+
+    for k in candidates:
+        lab = np.load(res_dir / f"face_labels_k{k:02d}.npy")
+        order = np.argsort(-np.bincount(lab, weights=area))
+        rank = np.empty_like(order)
+        rank[order] = np.arange(len(order))
+        rlab = rank[lab]
+        pal = part_id_to_rgba(np.arange(len(order)))[:, :3] / 255.0
+        face_rgb = pal[rlab]
+
+        center = 0.5 * (V.min(0) + V.max(0))
+        extent = float(np.ptp(V, 0).max())
+        V_exp, F_exp, C_exp, v_off = [], [], [], 0
+        for pid in range(len(order)):
+            sel = np.flatnonzero(rlab == pid)
+            if not len(sel):
+                continue
+            sf = F[sel]
+            uv, inv = np.unique(sf.reshape(-1), return_inverse=True)
+            sv = V[uv]
+            d = sv.mean(0) - center
+            dn = float(np.linalg.norm(d))
+            off = (d / dn if dn > 1e-6 * extent else np.array([0.0, 1.0, 0.0])) * 0.22 * extent
+            V_exp.append(sv + off)
+            F_exp.append(inv.reshape(-1, 3) + v_off)
+            C_exp.append(np.tile(pal[pid], (len(sel), 1)))
+            v_off += len(sv)
+        Ve = np.concatenate(V_exp).astype(np.float32)
+        Fe = np.concatenate(F_exp).astype(np.int64)
+        Ce = np.concatenate(C_exp).astype(np.float32)
+
+        v1 = render_mesh_nvdiffrast(V, F, yaw=-45, pitch=20, size=S, face_rgb=face_rgb)
+        v2 = render_mesh_nvdiffrast(V, F, yaw=135, pitch=20, size=S, face_rgb=face_rgb)
+        v3 = render_mesh_nvdiffrast(Ve, Fe, yaw=-45, pitch=22, size=S, face_rgb=Ce, dist_scale=2.6)
+        v4 = render_mesh_nvdiffrast(Ve, Fe, yaw=135, pitch=22, size=S, face_rgb=Ce, dist_scale=2.6)
+
+        row = Image.new("RGB", (S * 4, S + 44), (248, 248, 250))
+        for i, im in enumerate((v1, v2, v3, v4)):
+            row.paste(im, (i * S, 44))
+        d = ImageDraw.Draw(row)
+        badge = " [AUTO BEST]" if k == best_k else ""
+        d.rectangle([(0, 0), (S * 4, 44)], fill=(22, 24, 30))
+        d.text((12, 12), f"{name} | K={k}{badge}  (Front / Rear / Exploded Front / Exploded Rear)", fill=(245, 245, 245))
+        x_sw = S * 4 - 16 - len(order) * 44
+        for pid in range(len(order)):
+            c_u8 = tuple(int(round(x * 255)) for x in pal[pid])
+            d.rectangle([(x_sw, 10), (x_sw + 18, 30)], fill=c_u8, outline=(255, 255, 255))
+            d.text((x_sw + 21, 13), f"{pid}", fill=(240, 240, 240))
+            x_sw += 44
+        rows.append(row)
+
+    out_prev = ensure_dir(res_dir / "preview")
+    sheet = Image.new("RGB", (rows[0].width, rows[0].height * len(rows) + 4 * len(rows)), (12, 12, 14))
+    for i, r in enumerate(rows):
+        sheet.paste(r, (0, i * (r.height + 4)))
+    out_p = out_prev / "k_candidates.jpg"
+    sheet.save(out_p, quality=90)
+    return out_p
+
+
+def run_pbr_texturing(
+    tex_targets: list[dict],
+    ck: dict,
+    defs: dict,
+    dec_res: int,
+    seed: int,
+    force_k: int | None,
+    crop_resolver,
+):
+    """Optional Stage 2d PBR texturing via pretrained Trellis2TexturingPipeline."""
+    from trellis2.pipelines import Trellis2TexturingPipeline
+
+    tex_src = str(ck.get("texture_pipeline", "microsoft/TRELLIS.2-4B"))
+    print(f"\n=== Stage 2d: PBR Texturing ({len(tex_targets)} object(s), pipeline={tex_src}) ===", flush=True)
+    tex_pipe = Trellis2TexturingPipeline.from_pretrained(tex_src, config_file="texturing_pipeline.json")
+    tex_pipe.low_vram = True
+    tex_pipe.cuda()
+    tex_res = int(defs.get("texture_resolution", 1024))
+    tex_size = int(defs.get("texture_size", 2048))
+
+    for obj in tex_targets:
+        name = obj["name"]
+        crop = crop_resolver(obj)
+        if not crop or not Path(crop).is_file():
+            print(f"  [tex] {name}: skipped (no rgb_crop / best_rgb_crop)", flush=True)
+            continue
+        res_dir = Path(obj["dir"]) / f"res{dec_res}"
+        src_m = trimesh.load(res_dir / "mesh.obj", process=False, force="mesh")
+        gen_info_p = res_dir / "generation_info.json"
+        if gen_info_p.is_file():
+            gi = json.loads(gen_info_p.read_text())
+            map_ks = list(gi.get("candidate_ks", [gi["best_k"]]))
+        else:
+            map_ks = [json.loads((res_dir / "best_k.json").read_text())["best_k"]]
+        if force_k is not None and force_k not in map_ks:
+            if (res_dir / f"face_labels_k{force_k:02d}.npy").is_file():
+                map_ks.append(force_k)
+
+        with Image.open(crop) as opened:
+            img_in = opened.convert("RGBA")
+        # Force background removal when an opaque PNG has near-255 alpha noise (matches tenon/texture_mesh.py)
+        if int(np.array(img_in)[..., 3].min()) >= 250:
+            img_in = img_in.convert("RGB")
+
+        tt = time.time()
+        gc.collect()
+        torch.cuda.empty_cache()
+        try:
+            textured = tex_pipe.run(
+                src_m, img_in, seed=seed, preprocess_image=True, resolution=tex_res, texture_size=tex_size
+            )
+        except torch.OutOfMemoryError:
+            print(f"  [tex] {name}: OOM at resolution={tex_res}; retrying at resolution=512 (still {tex_size}px UV)", flush=True)
+            gc.collect()
+            torch.cuda.empty_cache()
+            textured = tex_pipe.run(
+                src_m, img_in, seed=seed, preprocess_image=True, resolution=512, texture_size=tex_size
+            )
+        except ValueError as exc:
+            print(f"  [tex] {name}: BiRefNet empty mask ({exc}); retrying with preprocess_image=False", flush=True)
+            img_sq = img_in.convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+            textured = tex_pipe.run(
+                src_m, img_sq, seed=seed, preprocess_image=False, resolution=tex_res, texture_size=tex_size
+            )
+
+        atomic_export_glb(textured, res_dir / "textured.glb")
+        tex_m = load_single_mesh(res_dir / "textured.glb")
+        area = src_m.area_faces
+        for mk in map_ks:
+            lab_p = res_dir / f"face_labels_k{mk:02d}.npy"
+            if not lab_p.is_file():
+                continue
+            lab = np.load(lab_p)
+            order = np.argsort(-np.bincount(lab, weights=area))
+            rank = np.empty_like(order)
+            rank[order] = np.arange(len(order))
+            rlab = rank[lab].astype(np.int32)
+            try:
+                tlab, _ = map_textured_face_labels(src_m, tex_m, rlab, 1e-6, 8)
+            except ValueError as exc:
+                print(f"    [tex:warn] {name} K={mk}: {exc}; falling back to 1-NN face centroid map", flush=True)
+                ns = normalize_like_texture_pipeline(src_m.vertices)
+                sc = ns[np.asarray(src_m.faces, dtype=np.int64)].mean(axis=1)
+                tc = np.asarray(tex_m.vertices)[np.asarray(tex_m.faces, dtype=np.int64)].mean(axis=1)
+                _, nn1 = cKDTree(sc).query(tc, k=1, workers=8)
+                tlab = rlab[nn1]
+            tdir = ensure_dir(res_dir / f"textured_parts_k{mk:02d}")
+            for pid in np.unique(tlab).tolist():
+                atomic_export_glb(make_textured_part(tex_m, tlab, pid), tdir / f"part_{pid:03d}.glb")
+        print(f"  [tex] {name:20s}: textured.glb + mapped Ks={map_ks} in {time.time() - tt:.1f}s", flush=True)
+
+    del tex_pipe
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 def main():
@@ -97,12 +380,6 @@ def main():
 
     cfg = load_runtime_config(args.config)
 
-    import numpy as np
-    import torch
-    import trimesh
-    from PIL import Image
-    from scipy.spatial import cKDTree
-
     print(f"[gpu] Using physical GPU CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', 'default')}", flush=True)
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required for TENON image-to-3D parts inference")
@@ -113,7 +390,6 @@ def main():
     from agglo_cluster_custom import hc_cut, ward_tree
     from inference import example_parts, select_parts_k
     from inference.example_parts_hires import remesh, ward_cuts
-    from inference.infer_pc_parts import project_point_cloud
     from inference.readout import lattice_adjacency, vertex_face_pairs, vote_to_faces
     from inference.remesh import export_obj_atomic, exported_y_up_to_internal_z_up
     import trellis2.models as models
@@ -121,8 +397,6 @@ def main():
     from trellis2.pipelines import Trellis2ImageTo3DPipeline
     from trellis2.pipelines.samplers import FlowEulerGuidanceIntervalSampler
     from trellis2.trainers.flow_matching.mixins.image_conditioned import DinoV3FeatureExtractor
-
-    s3 = _import_stage3_helpers()
 
     work = args.work_dir.expanduser().resolve()
     manifest = json.loads((work / "manifest.json").read_text())
@@ -134,6 +408,8 @@ def main():
     ck = cfg["checkpoints"]
     defs = cfg["defaults"]
     dec_res = int(ck.get("vae_decode_resolution", 512))
+    if dec_res != 512:
+        raise ValueError(f"Unsupported vae_decode_resolution={dec_res}; must be 512.")
     part_steps = int(args.part_steps or defs.get("part_steps", 12))
     part_cfg = float(args.part_cfg if args.part_cfg is not None else defs.get("part_cfg", 7.5))
     k_min = int(args.k_min if args.k_min is not None else defs.get("k_min", 2))
@@ -180,7 +456,7 @@ def main():
 
     with torch.inference_mode():
         if targets:
-            # STAGE 3a: Image -> 32^3 Active Voxels
+            # STAGE 2a: Image -> 32^3 Active Voxels
             coords_by_obj = {}
             processed_by_obj = {}
             ss_targets = []
@@ -200,7 +476,7 @@ def main():
             if ss_targets:
                 t0 = time.time()
                 ss_label = "pretrained:microsoft/TRELLIS.2-4B" if ss_ckpt is None else ss_ckpt.name
-                print(f"\n=== Stage 3a: Image SSFlow ({len(ss_targets)} object(s), ckpt={ss_label}) ===", flush=True)
+                print(f"\n=== Stage 2a: Image SSFlow ({len(ss_targets)} object(s), ckpt={ss_label}) ===", flush=True)
                 pipe = Trellis2ImageTo3DPipeline.from_pretrained("microsoft/TRELLIS.2-4B")
                 pipe.low_vram = True
                 if ss_ckpt is not None:
@@ -226,21 +502,21 @@ def main():
                     coords_by_obj[name] = coords_np
                     np.savez_compressed(res_dir / "active_voxels_predicted.npz", coords=coords_np, resolution=np.int32(32))
                     centers = (coords_np.astype(np.float32) + 0.5) / 32.0 - 0.5
-                    project_point_cloud(centers).save(res_prev / "active_voxels_predicted.png")
+                    _render_voxel_preview(centers).save(res_prev / "active_voxels_predicted.png")
                     print(f"  [ss] {name:20s}: {len(coords_np):,} active voxels @ 32^3 (crop={crop_p.name})", flush=True)
                     del cond_512, coords
                 del pipe
                 gc.collect()
                 torch.cuda.empty_cache()
-                print(f"Stage 3a finished in {time.time() - t0:.1f}s", flush=True)
+                print(f"Stage 2a finished in {time.time() - t0:.1f}s", flush=True)
 
-            # STAGE 3b: Image + 32^3 Coords -> 32-ch Co-Latent SLat
+            # STAGE 2b: Image + 32^3 Coords -> 32-ch Co-Latent SLat
             t1 = time.time()
-            print(f"\n=== Stage 3b: Image ShapeFlow ({len(targets)} object(s), run={part_run.name}, step={part_step}) ===", flush=True)
+            print(f"\n=== Stage 2b: Image ShapeFlow ({len(targets)} object(s), run={part_run.name}, step={part_step}) ===", flush=True)
             pf_den = getattr(models, part_cfg_j["models"]["denoiser"]["name"])(
-                **s3._abs_model_args(part_cfg_j["models"]["denoiser"]["args"], repo)
+                **_abs_model_args(part_cfg_j["models"]["denoiser"]["args"], repo)
             )
-            pf_ckpt = s3._ckpt_file(part_run, "denoiser", part_step, part_ema)
+            pf_ckpt = _ckpt_file(part_run, "denoiser", part_step, part_ema)
             pf_den.load_state_dict(torch.load(pf_ckpt, map_location="cpu", weights_only=True), strict=True)
             pf_den = pf_den.cuda().eval()
 
@@ -261,7 +537,7 @@ def main():
                 b_coords = np.concatenate([np.zeros((len(c_np), 1), dtype=np.int32), c_np], axis=1)
                 coords_t = torch.from_numpy(b_coords).int().cuda()
                 img_t = example_parts.cond_from_image(processed_by_obj[name], img_size)
-                with s3._amp_ctx(part_cfg_j):
+                with _amp_ctx(part_cfg_j):
                     cond_feat = dino(img_t)
                     neg_feat = torch.zeros_like(cond_feat)
                     torch.manual_seed(args.seed)
@@ -277,17 +553,17 @@ def main():
             del pf_den, dino
             gc.collect()
             torch.cuda.empty_cache()
-            print(f"Stage 3b finished in {time.time() - t1:.1f}s", flush=True)
+            print(f"Stage 2b finished in {time.time() - t1:.1f}s", flush=True)
 
-            # STAGE 3c: Co-Latent VAE Decoder + CuMesh Remesh + ward_vox26 + Cleanup + Fairing
+            # STAGE 2c: Co-Latent VAE Decoder + CuMesh Remesh + ward_vox26 + Cleanup + Fairing
             t2 = time.time()
             vae_step = int(ck["vae_step"])
             vae_ema = ck["vae_ema"]
-            print(f"\n=== Stage 3c: Co-Latent VAE Decoder ({vae_run.name}, step={vae_step}, res={dec_res}) ===", flush=True)
+            print(f"\n=== Stage 2c: Co-Latent VAE Decoder ({vae_run.name}, step={vae_step}, res={dec_res}) ===", flush=True)
             vae_dec = getattr(models, vae_cfg_j["models"]["decoder"]["name"])(
-                **s3._abs_model_args(vae_cfg_j["models"]["decoder"]["args"], repo)
+                **_abs_model_args(vae_cfg_j["models"]["decoder"]["args"], repo)
             )
-            vae_dec_ckpt = s3._ckpt_file(vae_run, "decoder", vae_step, vae_ema)
+            vae_dec_ckpt = _ckpt_file(vae_run, "decoder", vae_step, vae_ema)
             vae_dec.load_state_dict(torch.load(vae_dec_ckpt, map_location="cpu", weights_only=True), strict=True)
             vae_dec = vae_dec.cuda().eval()
             if hasattr(vae_dec, "set_resolution"):
@@ -374,10 +650,10 @@ def main():
 
                 mesh_yup = trimesh.Trimesh(vertices=v_yup, faces=f_rm, process=False)
                 for k in export_ks:
-                    s3._export_part_objs_and_exploded(mesh_yup, cuts[k], res_dir / f"parts_k{k:02d}", fair_iters=fair_iters)
+                    _export_part_objs_and_exploded(mesh_yup, cuts[k], res_dir / f"parts_k{k:02d}", fair_iters=fair_iters)
 
                 crop_ref = str(_resolve_crop(obj))
-                prev_p = s3._render_k_candidates_sheet(mesh_yup, res_dir, export_ks, best_res["best_k"], crop_ref, name)
+                prev_p = _render_k_candidates_sheet(mesh_yup, res_dir, export_ks, best_res["best_k"], name)
                 gen_info = {
                     "name": name,
                     "mode": "image_to_3d_parts",
@@ -406,12 +682,12 @@ def main():
             del vae_dec, slats_cpu
             gc.collect()
             torch.cuda.empty_cache()
-            print(f"Stage 3c finished in {time.time() - t2:.1f}s", flush=True)
+            print(f"Stage 2c finished in {time.time() - t2:.1f}s", flush=True)
 
         if args.texture and tex_targets:
-            s3.run_pbr_texturing(tex_targets, ck, defs, dec_res, args.seed, args.force_k, lambda o: str(_resolve_crop(o)))
+            run_pbr_texturing(tex_targets, ck, defs, dec_res, args.seed, args.force_k, lambda o: str(_resolve_crop(o)))
 
-    print("\n[tenon-img] Stage 3 complete.")
+    print("\n[tenon-img] Stage 2 complete.")
 
 
 if __name__ == "__main__":
